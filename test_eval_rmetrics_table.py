@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 
 from eval import rmetrics
+from eval.protocol import C2_EVAL_ID, DEFAULT_EVAL_CRITERION, MAIN_C2_V1_ID
 from eval.stats import cvar10, mcnemar, paired_dj
 
 
@@ -277,6 +278,116 @@ class RunFigures(unittest.TestCase):
         self.assertEqual(names, sorted([
             "r5_rank_selection.png", "r1_r2_early_vs_ss.png",
             "effort_vs_t_fire.png", "k0_rate.png"]))
+
+
+def _c2eval_row(policy, n, seed, **values):
+    values = {"criterion_id": C2_EVAL_ID, "t_detect": "199",
+              "stamp_bound": "phi", "post_c2_mean_abs": "0.5",
+              "post_c2_mean_square": "0.25", **values}
+    return _row(policy, n, seed, **values)
+
+
+class CriterionSeparation(unittest.TestCase):
+    """C2-eval outputs never land on, or mix with, V1 outputs."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_default_out_roots_are_suffixed_siblings(self):
+        source = self.root / "bundle"
+        cond = self.root / "knnref" / "k12"
+        self.assertEqual(rmetrics.default_out_root("c2", source, MAIN_C2_V1_ID),
+                         source / "derived_rmetrics")
+        self.assertEqual(rmetrics.default_out_root("c2", source),
+                         source / "derived_rmetrics_c2eval")
+        self.assertEqual(rmetrics.default_out_root("knnref", cond, MAIN_C2_V1_ID),
+                         cond.parent / "k12_rmetrics")
+        self.assertEqual(rmetrics.default_out_root("knnref", cond, C2_EVAL_ID),
+                         cond.parent / "k12_rmetrics_c2eval")
+        args = rmetrics.build_parser().parse_args(
+            ["compute", "--kind", "c2", "--source", str(source)])
+        self.assertEqual(args.criterion, DEFAULT_EVAL_CRITERION)
+
+    def test_compute_refuses_a_destination_of_the_other_criterion(self):
+        source = self.root / "bundle"
+        with self.assertRaisesRegex(ValueError, "V1 location"):
+            rmetrics.run_compute("c2", source, source / "derived_rmetrics", None,
+                                 1, None, criterion=C2_EVAL_ID)
+        v1_out = self.root / "v1_out"
+        rmetrics.write_summary([_row("det", 20, 0)], v1_out / rmetrics.SUMMARY_NAME)
+        with self.assertRaisesRegex(ValueError, "holds main_c2_v1"):
+            rmetrics.run_compute("c2", source, v1_out, None, 1, None,
+                                 criterion=C2_EVAL_ID)
+        c2_out = self.root / "c2_out"
+        rmetrics.write_summary([_c2eval_row("det", 20, 0)],
+                               c2_out / rmetrics.SUMMARY_NAME)
+        with self.assertRaisesRegex(ValueError, "holds c2_eval_w100_start"):
+            rmetrics.run_compute("c2", source, c2_out, None, 1, None,
+                                 criterion=MAIN_C2_V1_ID)
+
+    def test_c2_eval_summary_columns(self):
+        rows = [_c2eval_row("det", 20, 0)]
+        rows[0]["num_agents"] = 20
+        path = rmetrics.write_summary(rows, self.root / "s.csv")
+        with path.open() as stream:
+            header = next(csv.reader(stream))
+        self.assertEqual(header[6:12], ["source_path", "criterion_id", "t_fire",
+                                        "success", "J", "t_detect"])
+        self.assertEqual(header[12], "stamp_bound")
+        tail = header[-len(rmetrics.CHECK_COLUMNS) - 2:-len(rmetrics.CHECK_COLUMNS)]
+        self.assertEqual(tail, ["post_c2_mean_abs", "post_c2_mean_square"])
+        # C2-eval only adds columns; dropping them gives the V1 layout back
+        added = {"criterion_id", "t_detect", "stamp_bound",
+                 "post_c2_mean_abs", "post_c2_mean_square"}
+        self.assertEqual(
+            [name for name in rmetrics.summary_columns(C2_EVAL_ID)
+             if name not in added],
+            rmetrics.summary_columns(MAIN_C2_V1_ID))
+        self.assertFalse(added & set(rmetrics.summary_columns(MAIN_C2_V1_ID)))
+        with self.assertRaisesRegex(ValueError, "mix C2 criteria"):
+            rmetrics.write_summary([rows[0], _row("det", 20, 1)], self.root / "m.csv")
+
+    def test_table_refuses_mixed_criteria_and_names_its_criterion(self):
+        v1 = _write_csv(self.root / "v1.csv", [_row("det", 20, s) for s in range(3)])
+        c2 = _write_csv(self.root / "c2.csv", [
+            _c2eval_row("det", 20, s, t_fire=150 + s, success=1) for s in range(3)])
+        failed = _write_csv(self.root / "c2f.csv", [
+            _c2eval_row("acs", 20, 0, t_fire=-1, t_detect=-1, success=0,
+                        stamp_bound=""),
+            _c2eval_row("acs", 20, 1, t_detect=250)])
+        with self.assertRaisesRegex(ValueError, "arms mix C2 criteria"):
+            rmetrics.run_table({"V": v1, "C": c2}, [], self.root / "table.csv")
+        self.assertFalse((self.root / "table.csv").exists())
+
+        result = rmetrics.run_table({"C": c2, "F": failed}, [("C", "F")],
+                                    self.root / "table.csv")
+        out = Path(result["out"])
+        self.assertEqual(out.name, "table_c2eval.csv")
+        self.assertEqual(result["criterion"], C2_EVAL_ID)
+        self.assertFalse((self.root / "table.csv").exists())
+        with out.open() as stream:
+            rows = list(csv.DictReader(stream))
+        self.assertEqual({row["criterion_id"] for row in rows}, {C2_EVAL_ID})
+        by = {(r["arm"], r["metric"]): r for r in rows if r["comparison"] == "arm"}
+        self.assertNotIn(("C", "criterion_id"), by)
+        self.assertNotIn(("C", "stamp_bound"), by)
+        self.assertEqual(by[("C", "t_fire")]["median"], "151.0")
+        self.assertEqual((by[("F", "t_detect")]["median"], by[("F", "t_detect")]["n"]),
+                         ("250.0", "1"))
+        self.assertEqual(by[("C", "post_c2_mean_abs")]["median"], "0.5")
+        self.assertEqual(Path(rmetrics.run_table(
+            {"C": c2}, [], self.root / "t_c2eval.csv")["out"]).name, "t_c2eval.csv")
+
+    def test_figures_refuse_mixed_criteria(self):
+        v1 = _write_csv(self.root / "v1.csv", [_row("det", 4, 0)])
+        c2 = _write_csv(self.root / "c2.csv", [_c2eval_row("det", 4, 0)])
+        with self.assertRaisesRegex(ValueError, "arms mix C2 criteria"):
+            rmetrics.run_figures({"V": v1, "C": c2}, self.root / "figs")
+        self.assertFalse((self.root / "figs").exists())
 
 
 class StatsKit(unittest.TestCase):

@@ -8,6 +8,12 @@ the unified entry point.
 
 ## `main_c2_v1`: criterion of record
 
+Since 2026-10-27, reported evaluation numbers use C2-for-eval
+(`c2_eval_w100_start`: a 100-sample stability window, with the convergence
+time stamped at the start of the qualifying window; see `docs/C2_FOR_EVAL.md`).
+`main_c2_v1` remains the criterion episodes are collected and labelled under
+and the one training uses; `--criterion main_c2_v1` reproduces earlier outputs.
+
 An episode first fires C2 at state-boundary index `t` only when all three
 conditions hold:
 

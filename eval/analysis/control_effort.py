@@ -2,8 +2,10 @@
 
 The analysis accepts both ``main-c2-full-2.0`` episodes and the historical
 full Dynamic-k archives normalized by :func:`eval.artifacts.load_episode`.
-Convergence is always recomputed with the main criterion of record; archived
-legacy convergence labels are never reused.
+Convergence is always recomputed, under C2-for-eval by default or under the
+main criterion of record with ``criterion="main_c2_v1"``; archived legacy
+convergence labels are never reused.  The two criteria write to separate
+directories (``analysis/control_effort`` and ``analysis/control_effort_c2eval``).
 """
 from __future__ import annotations
 
@@ -21,7 +23,9 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from eval.artifacts import atomic_open, atomic_write_json, load_episode
-from eval.protocol import MAIN_C2_V1, judge_episode_c2
+from eval.protocol import (C2_EVAL_ID, CRITERIA, DEFAULT_EVAL_CRITERION,
+                           MAIN_C2_V1, MAIN_C2_V1_ID, criterion_metadata,
+                           judge_episode)
 
 from .bundle import resolve_analysis_output
 
@@ -51,6 +55,20 @@ HORIZON_METRICS = (
     "l2_energy_to_c2_or_horizon",
     "l2_norm_to_c2_or_horizon",
 )
+# C2-eval outputs only: the effort of holding the converged formation.
+MAINTENANCE_METRICS = ("post_c2_mean_abs", "post_c2_mean_square")
+SCHEMA_VERSIONS = {
+    MAIN_C2_V1_ID: "main-c2-control-effort-1.0",
+    C2_EVAL_ID: "c2-eval-control-effort-1.0",
+}
+OUTPUT_DIRNAMES = {
+    MAIN_C2_V1_ID: "control_effort",
+    C2_EVAL_ID: "control_effort_c2eval",
+}
+C2_LABELS = {
+    MAIN_C2_V1_ID: "main C2",
+    C2_EVAL_ID: "C2-for-eval (W=10 s, onset)",
+}
 
 
 def _mean_or_nan(values: np.ndarray) -> float:
@@ -83,9 +101,13 @@ def compute_effort_metrics(control_inputs: np.ndarray, t_fire: int,
     l1_rate = np.mean(np.abs(control), axis=1)
     l2_rate = np.mean(np.square(control), axis=1)
     stop = int(t_fire) if success else horizon
-    event_index = max(0, int(t_fire) - 1) if success else horizon
-    pre = slice(max(0, event_index - PRE_C2_WINDOW), event_index)
-    post = slice(event_index, min(horizon, event_index + POST_C2_WINDOW))
+    # The event action is t_fire - 1, i.e. -1 when the initial state already
+    # converged.  Windows keep that anchor; their part before index 0 does not
+    # exist, so each mean runs over the part that does (NaN when none).
+    event_index = int(t_fire) - 1 if success else horizon
+    pre = slice(max(0, event_index - PRE_C2_WINDOW), max(0, event_index))
+    post = slice(max(0, event_index),
+                 min(horizon, event_index + POST_C2_WINDOW))
 
     l1_integral = float(dt * np.sum(l1_rate[:stop]))
     l2_energy = float(dt * np.sum(l2_rate[:stop]))
@@ -127,15 +149,35 @@ def compute_effort_metrics(control_inputs: np.ndarray, t_fire: int,
     return metrics, temporal
 
 
+def maintenance_effort(l1_rate: np.ndarray, l2_rate: np.ndarray,
+                       t_fire: int) -> Dict[str, float]:
+    """Mean per-step agent-mean |u| and u^2 over control steps [t_fire, T).
+
+    These are the controls applied from the convergence state onward; NaN when
+    the episode never converged.
+    """
+    if int(t_fire) < 0:
+        return {name: float("nan") for name in MAINTENANCE_METRICS}
+    tail = slice(int(t_fire), None)
+    return {
+        "post_c2_mean_abs": _mean_or_nan(np.asarray(l1_rate)[tail]),
+        "post_c2_mean_square": _mean_or_nan(np.asarray(l2_rate)[tail]),
+    }
+
+
 def event_aligned(values: np.ndarray, t_fire: int,
                   offsets: np.ndarray = EVENT_OFFSETS) -> np.ndarray:
-    """Align a post-step control-rate series to the action reaching C2."""
+    """Align a post-step control-rate series to the action reaching C2.
+
+    Offsets falling outside the series, including offset 0 when ``t_fire`` is
+    the initial state, are NaN; the window is never shifted.
+    """
     values = np.asarray(values, dtype=np.float64)
     offsets = np.asarray(offsets, dtype=np.int32)
     aligned = np.full(offsets.shape, np.nan, dtype=np.float64)
     if int(t_fire) < 0:
         return aligned
-    event_index = max(0, int(t_fire) - 1)
+    event_index = int(t_fire) - 1
     indices = event_index + offsets
     valid = (indices >= 0) & (indices < values.shape[0])
     aligned[valid] = values[indices[valid]]
@@ -316,8 +358,14 @@ def _identity_from_view(view, states: np.ndarray) -> Tuple[int, str, int]:
     return n_agents, str(policy), int(seed)
 
 
-def analyze_episode(path: os.PathLike, manifest: Optional[Mapping[str, Any]] = None) -> Dict[str, Any]:
-    """Load and analyze one full episode, returning row and temporal series."""
+def analyze_episode(path: os.PathLike, manifest: Optional[Mapping[str, Any]] = None,
+                    criterion: str = DEFAULT_EVAL_CRITERION) -> Dict[str, Any]:
+    """Load and analyze one full episode, returning row and temporal series.
+
+    ``t_fire`` and every window anchored at convergence follow ``criterion``.
+    A C2-eval row also carries ``criterion_id``, ``t_detect``,
+    ``stamp_bound`` and the :data:`MAINTENANCE_METRICS`.
+    """
     manifest = manifest or {}
     view = load_episode(path)
     if not view.full:
@@ -343,9 +391,14 @@ def analyze_episode(path: os.PathLike, manifest: Optional[Mapping[str, Any]] = N
         reward = np.concatenate([np.asarray([np.nan], dtype=reward.dtype), reward])
     if reward.shape != (states.shape[0],):
         raise ValueError(f"reward must have T+1 values: {view.path}")
-    judgment = judge_episode_c2(phi, spatial, components, reward)
+    judgment = judge_episode(criterion, phi, spatial, components, reward)
     effort, temporal = compute_effort_metrics(
         controls, judgment["t_fire"], dt=dt, speed=speed)
+    criterion_column = {}
+    if criterion != MAIN_C2_V1_ID:
+        criterion_column["criterion_id"] = criterion
+        effort.update(maintenance_effort(
+            temporal["l1_rate"], temporal["l2_rate"], judgment["t_fire"]))
 
     expected_horizon = _manifest_value(manifest, ("horizon",), n_agents=n_agents)
     complete_horizon = (
@@ -368,6 +421,7 @@ def analyze_episode(path: os.PathLike, manifest: Optional[Mapping[str, Any]] = N
         "r0": r0,
         "initial_state_sha256": initial_hash,
         "official_c2_complete_horizon": int(complete_horizon),
+        **criterion_column,
         **judgment,
         **effort,
     }
@@ -398,7 +452,9 @@ def _finite_delta(learned: Any, baseline: Any) -> Tuple[float, float]:
     return delta, percent
 
 
-def paired_vs_pure_acs(records: Sequence[Mapping[str, Any]]) -> List[Dict[str, Any]]:
+def paired_vs_pure_acs(records: Sequence[Mapping[str, Any]],
+                       metrics: Sequence[str] = SUCCESS_METRICS + HORIZON_METRICS,
+                       ) -> List[Dict[str, Any]]:
     """Build one matched-seed row per learned policy episode."""
     baselines: Dict[Tuple[int, int], Mapping[str, Any]] = {}
     identities = set()
@@ -434,7 +490,7 @@ def paired_vs_pure_acs(records: Sequence[Mapping[str, Any]]) -> List[Dict[str, A
             "pure_acs_success": int(baseline["success"]),
             "both_success": int(bool(learned["success"] and baseline["success"])),
         }
-        for metric in SUCCESS_METRICS + HORIZON_METRICS:
+        for metric in metrics:
             learned_value, baseline_value = learned[metric], baseline[metric]
             if metric in SUCCESS_METRICS and not pair["both_success"]:
                 delta, percent = float("nan"), float("nan")
@@ -574,7 +630,8 @@ def _policy_order(policies: Iterable[str]) -> List[str]:
 def create_static_plots(records: Sequence[Mapping[str, Any]],
                         pairs: Sequence[Mapping[str, Any]],
                         event_rows: Sequence[Mapping[str, Any]],
-                        output_dir: Path) -> List[Path]:
+                        output_dir: Path, *,
+                        criterion: str = DEFAULT_EVAL_CRITERION) -> List[Path]:
     import matplotlib
     matplotlib.use("Agg", force=True)
     import matplotlib.pyplot as plt
@@ -585,12 +642,13 @@ def create_static_plots(records: Sequence[Mapping[str, Any]],
     populations = sorted(set(int(row["N"]) for row in records))
     colors = {policy: plt.get_cmap("tab10")(index % 10)
               for index, policy in enumerate(policies)}
+    c2_label = C2_LABELS[criterion]
     outputs = []
 
     fig, axes = plt.subplots(1, 2, figsize=(14, 5.5))
     for axis, metric, title in (
-        (axes[0], "env_l1_cost_to_c2", "Environment L1 cost to main C2"),
-        (axes[1], "l2_energy_to_c2", "Quadratic L2 energy to main C2"),
+        (axes[0], "env_l1_cost_to_c2", f"Environment L1 cost to {c2_label}"),
+        (axes[1], "l2_energy_to_c2", f"Quadratic L2 energy to {c2_label}"),
     ):
         positions, labels, data, facecolors = [], [], [], []
         cursor = 1
@@ -660,9 +718,9 @@ def create_static_plots(records: Sequence[Mapping[str, Any]],
     fig, axes = plt.subplots(1, 2, figsize=(13, 5.2))
     for axis, pre_metric, post_metric, title in (
         (axes[0], "pre100_mean_abs", "post100_mean_abs",
-         "Mean |u| around main C2"),
+         f"Mean |u| around {c2_label}"),
         (axes[1], "pre100_mean_square", "post100_mean_square",
-         "Mean u² around main C2"),
+         f"Mean u² around {c2_label}"),
     ):
         positions, labels = [], []
         cursor = 0
@@ -719,7 +777,7 @@ def create_static_plots(records: Sequence[Mapping[str, Any]],
                     axis.fill_between(x, q25, q75, color=colors[policy], alpha=0.16)
                 axis.axvline(0.0, color="black", linewidth=0.8)
                 axis.set_title(f"N={n_agents}, {metric}")
-                axis.set_xlabel("physical time from main C2 (s)")
+                axis.set_xlabel(f"physical time from {c2_label} (s)")
                 axis.grid(alpha=0.25)
         axes[0, 0].legend(fontsize=8)
         fig.tight_layout()
@@ -801,33 +859,75 @@ def build_parser() -> argparse.ArgumentParser:
                         help="bundle directory or its manifest.json")
     parser.add_argument("--output-dir", type=Path, default=None,
                         help=("default for canonical bundles: "
-                              "<bundle>/analysis/control_effort; required "
-                              "outside legacy/noncanonical inputs"))
+                              "<bundle>/analysis/control_effort[_c2eval]; "
+                              "required outside legacy/noncanonical inputs"))
     parser.add_argument("--animations", action="store_true",
                         help="also render one simple matched-seed MP4 per N")
     parser.add_argument("--animation-stride", type=int, default=10)
     parser.add_argument("--animation-fps", type=int, default=15)
+    parser.add_argument("--criterion", choices=tuple(CRITERIA),
+                        default=DEFAULT_EVAL_CRITERION,
+                        help="C2 criterion to judge under (default: %(default)s)")
     return parser
+
+
+def _refuse_other_criterion(output_dir: Path, criterion: str,
+                            v1_dir: Path) -> None:
+    """Keep the outputs of the two criteria in separate directories."""
+    if criterion != MAIN_C2_V1_ID and output_dir.resolve() == v1_dir.resolve():
+        raise ValueError(
+            f"{criterion} outputs must not go to the V1 location {v1_dir}")
+    existing = output_dir / "control_effort_manifest.json"
+    if existing.is_file():
+        with existing.open("r", encoding="utf-8") as stream:
+            found = json.load(stream).get("criterion", {}).get(
+                "id", MAIN_C2_V1_ID)
+        if found != criterion:
+            raise ValueError(
+                f"{output_dir} holds {found} outputs; refusing to write "
+                f"{criterion} outputs there")
 
 
 def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None,
                     animations: bool = False, *, animation_stride: int = 10,
-                    animation_fps: int = 15) -> Dict[str, Any]:
+                    animation_fps: int = 15,
+                    criterion: str = DEFAULT_EVAL_CRITERION,
+                    output_dir: Optional[os.PathLike] = None) -> Dict[str, Any]:
     """Analyze a population bundle and return JSON-serializable outputs.
 
     This is the programmatic entry point used by ``python -m eval
     control-effort``.  ``dt``, ``speed``, and ``r0`` are resolved from episode
     metadata first and the bundle manifest second; this function supplies no
     physical defaults.
+
+    ``output_dir`` and ``output`` name the same explicit destination (give at
+    most one).  Without it a canonical bundle writes ``main_c2_v1`` outputs to
+    ``analysis/control_effort`` and C2-eval outputs to
+    ``analysis/control_effort_c2eval``; C2-eval outputs never go to the V1
+    location.
     """
+    if criterion not in CRITERIA:
+        raise ValueError(f"unknown C2 criterion: {criterion!r}")
+    if output is not None and output_dir is not None and (
+            Path(output).expanduser().resolve()
+            != Path(output_dir).expanduser().resolve()):
+        raise ValueError("pass the analysis output directory once: "
+                         f"output={output} vs output_dir={output_dir}")
+    destination = output_dir if output_dir is not None else output
     root, manifest, episode_paths = discover_bundle_episodes(run)
     output_dir = resolve_analysis_output(
-        root, manifest, output, "analysis", "control_effort")
+        root, manifest, destination, "analysis", OUTPUT_DIRNAMES[criterion])
+    _refuse_other_criterion(output_dir, criterion,
+                            root / "analysis" / OUTPUT_DIRNAMES[MAIN_C2_V1_ID])
 
-    analyses = [analyze_episode(path, manifest) for path in episode_paths]
+    analyses = [analyze_episode(path, manifest, criterion)
+                for path in episode_paths]
     records = sorted((item["row"] for item in analyses),
                      key=lambda row: (row["N"], str(row["policy"]), row["seed"]))
-    pairs = paired_vs_pure_acs(records)
+    pair_metrics = SUCCESS_METRICS + HORIZON_METRICS
+    if criterion != MAIN_C2_V1_ID:
+        pair_metrics = SUCCESS_METRICS + MAINTENANCE_METRICS + HORIZON_METRICS
+    pairs = paired_vs_pure_acs(records, pair_metrics)
     event_rows = summarize_event_aligned(analyses)
 
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -838,7 +938,7 @@ def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None,
         "N", "policy", "pure_acs_policy", "seed", "learned_success",
         "pure_acs_success", "both_success",
     ]
-    for metric in SUCCESS_METRICS + HORIZON_METRICS:
+    for metric in pair_metrics:
         pair_columns.extend([
             f"learned_{metric}", f"pure_acs_{metric}", f"delta_{metric}",
             f"percent_change_{metric}",
@@ -847,6 +947,11 @@ def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None,
         "N", "policy", "metric", "offset_steps", "offset_seconds", "n",
         "mean", "q25", "median", "q75",
     ]
+    if criterion != MAIN_C2_V1_ID:
+        pair_columns.insert(0, "criterion_id")
+        event_columns.insert(0, "criterion_id")
+        pairs = [{"criterion_id": criterion, **pair} for pair in pairs]
+        event_rows = [{"criterion_id": criterion, **row} for row in event_rows]
     persisted_records = []
     for record in records:
         persisted = dict(record)
@@ -855,7 +960,8 @@ def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None,
     _atomic_write_csv(episodes_csv, persisted_records)
     _atomic_write_csv(pairs_csv, pairs, pair_columns)
     _atomic_write_csv(event_csv, event_rows, event_columns)
-    plots = create_static_plots(records, pairs, event_rows, output_dir)
+    plots = create_static_plots(records, pairs, event_rows, output_dir,
+                                criterion=criterion)
     animation_paths = (
         create_simple_animations(
             analyses, output_dir, stride=animation_stride, fps=animation_fps)
@@ -876,7 +982,7 @@ def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None,
         "animations": [os.path.relpath(path, output_dir) for path in animation_paths],
     }
     analysis_manifest = {
-        "schema_version": "main-c2-control-effort-1.0",
+        "schema_version": SCHEMA_VERSIONS[criterion],
         "path_base": "control_effort_manifest_directory",
         "source_bundle": os.path.relpath(root, output_dir),
         "source_run_id": manifest.get("run_id"),
@@ -892,9 +998,12 @@ def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None,
         "paired_count": len(pairs),
         "outputs": persisted_outputs,
     }
+    if criterion != MAIN_C2_V1_ID:
+        # ``protocol`` stays the collection protocol; this is the judgment.
+        analysis_manifest["criterion"] = criterion_metadata(criterion)
     analysis_manifest_path = output_dir / "control_effort_manifest.json"
     atomic_write_json(analysis_manifest_path, analysis_manifest)
-    return {
+    result = {
         "schema_version": analysis_manifest["schema_version"],
         "episodes": len(records),
         "pairs": len(pairs),
@@ -904,13 +1013,17 @@ def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None,
         "manifest": str(analysis_manifest_path),
         "outputs": absolute_outputs,
     }
+    if criterion != MAIN_C2_V1_ID:
+        result["criterion"] = criterion
+    return result
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     result = run_from_bundle(
         args.bundle, output=args.output_dir, animations=args.animations,
-        animation_stride=args.animation_stride, animation_fps=args.animation_fps)
+        animation_stride=args.animation_stride, animation_fps=args.animation_fps,
+        criterion=args.criterion)
     print(json.dumps(result, sort_keys=True))
     return 0
 

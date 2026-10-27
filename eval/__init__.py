@@ -13,7 +13,11 @@ The C2 protocol these tools implement: fixed-horizon rollouts capped at 6000
 steps, deterministic (argmax) actions, L = 250 unless --bound says otherwise,
 convergence judged offline (phi > 0.98 held over 50 steps, one r0-component
 over 300 steps, spatial-entropy band < 5%), J = accumulated control cost up to
-the firing step.
+the firing step.  That is main C2 (``main_c2_v1``), the criterion episodes are
+collected, labelled and validated under; post-hoc analyses report C2-for-eval
+(``c2_eval_w100_start``: the same conditions over a 100-step stability window,
+convergence time stamped at the start of the qualifying window) by default and
+take ``--criterion main_c2_v1`` to reproduce the recorded outputs.
 
 The copies under studies/*/src are the records of the studies that produced
 them and are kept unmodified; this package is the version to run.

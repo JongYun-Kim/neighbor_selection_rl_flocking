@@ -1,10 +1,16 @@
 """Unit tests for the post-hoc R1-R6 metrics in eval.rmetrics."""
 
+import json
+import tempfile
 import unittest
+from pathlib import Path
 
 import numpy as np
 
-from eval.rmetrics import (boundary_tolerance, selection_arrays, self_checks,
+from eval.analysis.control_effort import MAINTENANCE_METRICS, compute_effort_metrics
+from eval.protocol import C2_EVAL_ID, MAIN_C2_V1_ID, criterion_metadata
+from eval.rmetrics import (R_COLUMNS, WINDOW_NAMES, boundary_tolerance,
+                           process_episode, selection_arrays, self_checks,
                            window_slices, window_summary,
                            _selection_is_rank_faithful)
 
@@ -275,6 +281,134 @@ class ShapeValidationTest(unittest.TestCase):
         states = _states(_line([0.0, 1.0], 1))
         with self.assertRaises(ValueError):
             selection_arrays(states, np.zeros((1, 2, 3), dtype=bool), r0=60.0)
+
+
+class ProcessEpisodeCriterionTest(unittest.TestCase):
+    """The stored V1 verdict is checked first; the row follows the criterion.
+
+    Three agents hold a line for 400 steps.  phi rises above the goal at step
+    150 and every other condition holds from 0, so V1 fires at 299 while
+    C2-for-eval detects at 199 and stamps t_c = 150 (phi-bound).
+    """
+
+    HORIZON = 400
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        steps = self.HORIZON
+        masks = np.zeros((steps, 3, 3), dtype=bool)
+        masks[:, 0, 1] = masks[:, 1, 0] = masks[:, 2, 1] = True
+        self.controls = np.full((steps, 3), 0.1)
+        self.controls[200:] = 0.2
+        phi = np.full(steps + 1, 0.99)
+        phi[:150] = 0.5
+        reward = np.full(steps + 1, -1.0, dtype=np.float32)
+        reward[0] = np.nan
+        min_pair = np.ones(steps + 1)
+        min_pair[200] = 0.3
+        self.arrays = {
+            "meta": json.dumps({"r0": 10.0, "dt": 0.1, "speed": 15.0}),
+            "agent_states": _states(_line([0.0, 1.0, 3.0], steps)),
+            "binary_actions": masks, "control_inputs": self.controls,
+            "phi": phi, "s_ent": np.full(steps + 1, 40.0),
+            "n_comp_r0": np.ones(steps + 1), "reward": reward,
+            "min_pair": min_pair,
+        }
+        v1_effort, _ = compute_effort_metrics(self.controls, 299, 0.1, 15.0)
+        self.effort_reference = {
+            name: str(v1_effort[name]) for name in (
+                "l1_integral_to_c2", "l2_energy_to_c2", "full_mean_abs",
+                "full_mean_square")}
+
+    def _spec(self, criterion, t_fire=299, j_value=299.0):
+        path = self.root / f"episode_{t_fire}.npz"
+        np.savez(path, t_fire=np.asarray(t_fire), success=np.asarray(1),
+                 J=np.asarray(j_value), **self.arrays)
+        return {
+            "kind": "population", "path": str(path),
+            "out_path": str(self.root / "derived" / f"{criterion}.rmetrics.npz"),
+            "arm": "unit", "run_id": "r", "policy": "deterministic",
+            "seed": "7", "u_max": 0.5,
+            "reference": {"effort": self.effort_reference},
+            "criterion": criterion,
+        }
+
+    @staticmethod
+    def _derived_meta(spec):
+        with np.load(spec["out_path"], allow_pickle=True) as handle:
+            return json.loads(str(handle["meta"]))
+
+    def test_v1_row_is_judged_and_tagged_as_before(self):
+        spec = self._spec(MAIN_C2_V1_ID)
+        row = process_episode(spec)
+        self.assertEqual((row["t_fire"], row["success"], row["J"]), (299, 1, 299.0))
+        for name in ("criterion_id", "t_detect", "stamp_bound", *MAINTENANCE_METRICS):
+            self.assertNotIn(name, row)
+        self.assertEqual(row["min_pair_min_post_c2"], 1.0)
+        self.assertAlmostEqual(row["l1_integral_to_c2"], 0.1 * (200 * 0.1 + 99 * 0.2))
+        self.assertIs(row["check_effort_matches_control_effort_csv"], True)
+        meta = self._derived_meta(spec)
+        self.assertEqual(meta["schema"], "rmetrics-1.0")
+        self.assertNotIn("criterion", meta)
+
+    def test_c2_eval_row_anchors_at_t_c_and_checks_v1_effort(self):
+        spec = self._spec(C2_EVAL_ID)
+        row = process_episode(spec)
+        self.assertEqual(
+            (row["criterion_id"], row["t_fire"], row["t_detect"],
+             row["stamp_bound"], row["success"], row["J"]),
+            (C2_EVAL_ID, 150, 199, "phi", 1, 150.0))
+        self.assertEqual(row["min_pair_min_post_c2"], 0.3)
+        self.assertAlmostEqual(row["l1_integral_to_c2"], 0.1 * 150 * 0.1)
+        # control steps [150, 400): 50 at 0.1, then 200 at 0.2
+        self.assertAlmostEqual(row["post_c2_mean_abs"], (50 * 0.1 + 200 * 0.2) / 250)
+        self.assertAlmostEqual(row["post_c2_mean_square"],
+                               (50 * 0.01 + 200 * 0.04) / 250)
+        # the stored control-effort CSV is V1, so V1 effort is what matches it
+        self.assertIs(row["check_effort_matches_control_effort_csv"], True)
+        meta = self._derived_meta(spec)
+        self.assertEqual(meta["schema"], "rmetrics-c2eval-1.0")
+        self.assertEqual(meta["criterion"], criterion_metadata(C2_EVAL_ID))
+
+        # R1-R6 are horizon-anchored: identical under both criteria
+        v1_row = process_episode(self._spec(MAIN_C2_V1_ID))
+        for window in WINDOW_NAMES:
+            for name in R_COLUMNS:
+                column = f"{name}_{window}"
+                np.testing.assert_equal(row[column], v1_row[column], column)
+
+    def test_a_tampered_stored_verdict_stops_both_criteria(self):
+        for criterion in (MAIN_C2_V1_ID, C2_EVAL_ID):
+            for stored in ({"t_fire": 300}, {"j_value": 298.0}):
+                with self.subTest(criterion=criterion, stored=stored), \
+                        self.assertRaisesRegex(ValueError, "re-judgment differs"):
+                    process_episode(self._spec(criterion, **stored))
+
+    def test_a_tampered_reference_row_stops_the_c2_lane(self):
+        spec = self._spec(C2_EVAL_ID)
+        spec["kind"] = "c2"
+        spec["reference"] = {"judged": {"t_fire": "150", "success": "1", "J": "150.0"}}
+        with self.assertRaisesRegex(ValueError, "re-judgment differs"):
+            process_episode(spec)
+        spec["reference"] = {"judged": {"t_fire": "299", "success": "1", "J": "299.0"}}
+        self.assertEqual(process_episode(spec)["t_fire"], 150)
+
+    def test_convergence_at_the_initial_state_does_not_crash(self):
+        self.arrays["phi"] = np.full(self.HORIZON + 1, 0.99)
+        row = process_episode(self._spec(C2_EVAL_ID))
+        self.assertEqual(
+            (row["t_fire"], row["t_detect"], row["stamp_bound"], row["J"]),
+            (0, 99, "window", 0.0))
+        self.assertEqual(row["l1_integral_to_c2"], 0.0)
+        self.assertTrue(np.isnan(row["sat_frac_to_c2"]))
+        self.assertTrue(np.isnan(row["pre100_mean_abs"]))
+        self.assertEqual(row["min_pair_min_post_c2"], 0.3)
+
+    def test_unknown_criterion_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "unknown C2 criterion"):
+            process_episode(self._spec("c2_v2"))
 
 
 if __name__ == "__main__":

@@ -18,6 +18,12 @@ mean(u^2) cannot be reconstructed from it, and this module deliberately emits no
 ``l2_*`` / ``rms_*`` column anywhere; use the population suite for quadratic
 energy, per-agent, radius or heatmap analysis.
 
+Every stored outcome is first re-judged under main C2 (V1), the criterion the
+episodes were labelled under, and a disagreement is fatal.  The emitted rows are
+then judged under ``criterion``: C2-for-eval by default, written to
+``analysis/control_effort_c2eval``; ``criterion="main_c2_v1"`` reproduces the
+recorded ``analysis/control_effort`` outputs.
+
     python -m eval.analysis.sensitivity_effort compute --run <bundle>/sensitivity
     python -m eval.analysis.sensitivity_effort compare --arm dknn=<csv> --out <dir>
 """
@@ -35,7 +41,9 @@ from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 
 from eval.artifacts import atomic_open, atomic_write_json, load_episode
-from eval.protocol import MAIN_C2_V1, judge_episode_c2
+from eval.protocol import (C2_EVAL_ID, CRITERIA, DEFAULT_EVAL_CRITERION,
+                           MAIN_C2_V1, MAIN_C2_V1_ID, criterion_metadata,
+                           judge_episode, judge_episode_c2)
 from eval.rmetrics import arm_style
 
 from .control_effort import (EVENT_OFFSETS, POST_C2_WINDOW, PRE_C2_WINDOW,
@@ -44,6 +52,14 @@ from .control_effort import (EVENT_OFFSETS, POST_C2_WINDOW, PRE_C2_WINDOW,
 
 SCHEMA_VERSION = "main-c2-sensitivity-effort-1.0"
 COMPARE_SCHEMA_VERSION = "main-c2-sensitivity-effort-compare-1.0"
+SCHEMA_VERSIONS = {MAIN_C2_V1_ID: SCHEMA_VERSION,
+                   C2_EVAL_ID: "c2-eval-sensitivity-effort-1.0"}
+COMPARE_SCHEMA_VERSIONS = {MAIN_C2_V1_ID: COMPARE_SCHEMA_VERSION,
+                           C2_EVAL_ID: "c2-eval-sensitivity-effort-compare-1.0"}
+OUTPUT_DIRNAMES = {MAIN_C2_V1_ID: "control_effort",
+                   C2_EVAL_ID: "control_effort_c2eval"}
+C2_LABELS = {MAIN_C2_V1_ID: "main C2",
+             C2_EVAL_ID: "C2-for-eval (W=10 s, onset)"}
 SPARSE_SCHEMA = "main-c2-sensitivity-sparse-1.0"
 BUNDLE_SCHEMA = "sensitivity-bundle-1.0"
 SUITE_ID = "sensitivity_v1"
@@ -109,6 +125,12 @@ OUTCOME_COLUMNS = ("t_fire", "t_fire_seconds", "success", "nonconverged", "J")
 EPISODE_COLUMNS = (PROVENANCE_COLUMNS + OUTCOME_COLUMNS
                    + tuple(metric for metric in METRICS
                            if metric not in OUTCOME_COLUMNS))
+# C2-eval episode rows only: the judgment's extra fields and the mean |u| of
+# holding the converged formation, over control steps [t_fire, T).
+MAINTENANCE_METRICS = ("post_c2_mean_abs",)
+C2_EVAL_EPISODE_COLUMNS = (EPISODE_COLUMNS
+                           + ("criterion_id", "t_detect", "stamp_bound")
+                           + MAINTENANCE_METRICS)
 SETTING_IDENTITY = (
     "arm", "run_id", "checkpoint_id", "checkpoint_hash", "mode", "factor",
     "factor_value", "setting_id", "memberships", "N", "num_agents",
@@ -223,9 +245,13 @@ def compute_sparse_effort_metrics(mean_abs_control: np.ndarray,
     if success and int(t_fire) > horizon:
         raise ValueError("C2 firing index exceeds the control horizon")
     stop = int(t_fire) if success else horizon
-    event_index = max(0, int(t_fire) - 1) if success else horizon
-    pre = slice(max(0, event_index - PRE_C2_WINDOW), event_index)
-    post = slice(event_index, min(horizon, event_index + POST_C2_WINDOW))
+    # The event action is t_fire - 1 (-1 when the initial state converged), as
+    # in eval.analysis.control_effort: each window keeps that anchor and its
+    # mean runs over the part that exists (NaN when none).
+    event_index = int(t_fire) - 1 if success else horizon
+    pre = slice(max(0, event_index - PRE_C2_WINDOW), max(0, event_index))
+    post = slice(max(0, event_index),
+                 min(horizon, event_index + POST_C2_WINDOW))
 
     l1_integral = float(dt * np.sum(m1[:stop]))
     success_value = lambda value: value if success else float("nan")
@@ -273,16 +299,25 @@ def _same_number(actual: Any, expected: Any) -> bool:
 
 
 def analyze_sparse_episode(path: os.PathLike, *, arm: Optional[str] = None,
-                           recompute_judgment: bool = True) -> Dict[str, Any]:
+                           recompute_judgment: bool = True,
+                           criterion: str = DEFAULT_EVAL_CRITERION
+                           ) -> Dict[str, Any]:
     """Load one sparse sensitivity episode and derive its effort row.
 
-    Returns ``{"row": {...}, "l1_rate": (T,), "sat_rate": (T,),
-    "peak_rate": (T,)}``.  Every contract violation raises: a foreign schema, a
-    multi-substep policy interval, a policy interval that is not the dynamics
-    step, a control magnitude above the configured cap, and -- unless
-    ``recompute_judgment`` is false -- a stored outcome that the main C2 judge
-    does not reproduce from the stored series.
+    Returns ``{"row": {...}, "main_c2_v1": {...}, "l1_rate": (T,),
+    "sat_rate": (T,), "peak_rate": (T,)}``.  Every contract violation raises: a
+    foreign schema, a multi-substep policy interval, a policy interval that is
+    not the dynamics step, a control magnitude above the configured cap, and --
+    unless ``recompute_judgment`` is false -- a stored outcome that the main C2
+    judge does not reproduce from the stored series.
+
+    ``main_c2_v1`` is that checked (or, unchecked, the stored) V1 outcome.  The
+    row is judged under ``criterion``; a C2-eval row also carries
+    ``criterion_id``, ``t_detect``, ``stamp_bound`` and the
+    :data:`MAINTENANCE_METRICS`.
     """
+    if criterion not in CRITERIA:
+        raise ValueError(f"unknown C2 criterion: {criterion!r}")
     view = load_episode(path)
     if view.schema_version != SPARSE_SCHEMA:
         raise ValueError(
@@ -329,6 +364,10 @@ def analyze_sparse_episode(path: os.PathLike, *, arm: Optional[str] = None,
                 f"stored outcome {stored}: {view.path}")
     else:
         judgment = dict(stored)
+    main_c2_v1 = {name: judgment[name] for name in ("t_fire", "success", "J")}
+    if criterion != MAIN_C2_V1_ID:
+        judgment = judge_episode(criterion, view["phi"], view["s_ent"],
+                                 view["n_comp_r0"], view["reward"])
 
     metrics, temporal = compute_sparse_effort_metrics(
         view["mean_abs_control"], view["max_abs_control"],
@@ -376,7 +415,16 @@ def analyze_sparse_episode(path: os.PathLike, *, arm: Optional[str] = None,
     for name in FACTOR_PARAMETERS:
         row[name] = float(_meta_value(meta, name, view.path))
     row["num_agents"] = int(row["num_agents"])
-    return {"row": row, **temporal}
+    if criterion != MAIN_C2_V1_ID:
+        row.update({
+            "criterion_id": criterion,
+            "t_detect": int(judgment["t_detect"]),
+            "stamp_bound": str(judgment["stamp_bound"]),
+            "post_c2_mean_abs": (
+                _mean_or_nan(temporal["l1_rate"][t_fire:]) if success
+                else float("nan")),
+        })
+    return {"row": row, "main_c2_v1": main_c2_v1, **temporal}
 
 
 def _metric_value(row: Mapping[str, Any], metric: str) -> float:
@@ -620,10 +668,29 @@ def discover_bundle_episodes(run: os.PathLike) -> Tuple[Path, Dict[str, Any],
     return root, manifest, rows
 
 
-def _analysis_output(root: Path, output: Optional[os.PathLike]) -> Path:
+def _analysis_output(root: Path, output: Optional[os.PathLike],
+                     criterion: str = MAIN_C2_V1_ID) -> Path:
     if output is not None:
         return Path(output).expanduser().resolve()
-    return root / "analysis" / "control_effort"
+    return root / "analysis" / OUTPUT_DIRNAMES[criterion]
+
+
+def _refuse_other_criterion(directory: Path, manifest_name: str,
+                            criterion: str, v1_dir: Optional[Path] = None
+                            ) -> None:
+    """Keep the outputs of the two criteria in separate directories."""
+    if (criterion != MAIN_C2_V1_ID and v1_dir is not None
+            and directory.resolve() == v1_dir.resolve()):
+        raise ValueError(
+            f"{criterion} outputs must not go to the V1 location {v1_dir}")
+    existing = directory / manifest_name
+    if existing.is_file():
+        with existing.open("r", encoding="utf-8") as stream:
+            found = json.load(stream).get("criterion", {}).get(
+                "id", MAIN_C2_V1_ID)
+        if found != criterion:
+            raise ValueError(f"{directory} holds {found} outputs; refusing to "
+                             f"write {criterion} outputs there")
 
 
 BRIDGE_COLUMNS = ("path", "setting_id", "policy", "seed", "t_fire", "success",
@@ -640,8 +707,13 @@ def _bridge_reference(row: Mapping[str, str]) -> Dict[str, str]:
 
 
 def _cross_check_episodes_csv(row: Mapping[str, Any],
-                              reference: Mapping[str, str]) -> None:
-    """Bit-exact bridge to the bundle's own per-episode reductions."""
+                              reference: Mapping[str, str],
+                              main_c2_v1: Mapping[str, Any]) -> None:
+    """Bit-exact bridge to the bundle's own per-episode reductions.
+
+    The bundle's table holds the main C2 (V1) outcome, so ``main_c2_v1`` -- not
+    the row's own criterion -- is what is compared.
+    """
     for derived, stored in (("full_mean_abs", "mean_abs_control"),
                             ("peak_abs_full", "max_abs_control"),
                             ("sat_frac_full", "control_saturation_fraction")):
@@ -649,8 +721,8 @@ def _cross_check_episodes_csv(row: Mapping[str, Any],
             raise ValueError(
                 f"{derived} {row[derived]!r} != summaries/episodes.csv "
                 f"{stored} {reference[stored]!r}: {row['path']}")
-    if int(row["t_fire"]) != int(reference["t_fire"]) or (
-            int(row["success"]) != int(reference["success"])):
+    if int(main_c2_v1["t_fire"]) != int(reference["t_fire"]) or (
+            int(main_c2_v1["success"]) != int(reference["success"])):
         raise ValueError(
             f"outcome disagrees with summaries/episodes.csv: {row['path']}")
 
@@ -659,16 +731,23 @@ def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None, *,
                     arm: Optional[str] = None, event_aligned: bool = True,
                     settings: Optional[Sequence[str]] = None,
                     policies: Optional[Sequence[str]] = None,
-                    seeds: Optional[Sequence[int]] = None) -> Dict[str, Any]:
+                    seeds: Optional[Sequence[int]] = None,
+                    criterion: str = DEFAULT_EVAL_CRITERION) -> Dict[str, Any]:
     """Derive the sparse effort tables for one sensitivity bundle.
 
     Episodes are streamed: only the event-aligned offset window of a successful
     episode is retained, never the 6000-step series.  Every episode is also
     checked against ``summaries/episodes.csv``, whose whole-episode reductions
-    must match bit for bit.
+    and main C2 outcome must match bit for bit.  Rows are judged under
+    ``criterion``; without ``output`` they go to
+    ``analysis/control_effort`` (main_c2_v1) or ``analysis/control_effort_c2eval``.
     """
+    if criterion not in CRITERIA:
+        raise ValueError(f"unknown C2 criterion: {criterion!r}")
     root, manifest, csv_rows = discover_bundle_episodes(run)
-    output_dir = _analysis_output(root, output)
+    output_dir = _analysis_output(root, output, criterion)
+    _refuse_other_criterion(output_dir, "sensitivity_effort_manifest.json",
+                            criterion, _analysis_output(root, None))
     wanted_settings = None if settings is None else {str(s) for s in settings}
     wanted_policies = None if policies is None else {str(p) for p in policies}
     wanted_seeds = None if seeds is None else {int(s) for s in seeds}
@@ -688,9 +767,10 @@ def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None, *,
     for reference in selected:
         path = Path(reference["path"])
         analysis = analyze_sparse_episode(
-            path if path.is_absolute() else root / path, arm=arm)
+            path if path.is_absolute() else root / path, arm=arm,
+            criterion=criterion)
         row = analysis["row"]
-        _cross_check_episodes_csv(row, reference)
+        _cross_check_episodes_csv(row, reference, analysis["main_c2_v1"])
         if event_aligned:
             accumulator.add(row, analysis)
         records.append(row)
@@ -707,8 +787,10 @@ def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None, *,
         item = dict(row)
         item["path"] = os.path.relpath(row["path"], root)
         persisted.append(item)
-    episodes_out = _write_csv(output_dir / "episode_sensitivity_effort.csv",
-                              persisted, EPISODE_COLUMNS)
+    episodes_out = _write_csv(
+        output_dir / "episode_sensitivity_effort.csv", persisted,
+        EPISODE_COLUMNS if criterion == MAIN_C2_V1_ID
+        else C2_EVAL_EPISODE_COLUMNS)
     settings_out = _write_csv(output_dir / "setting_effort.csv", settings_rows,
                               SETTING_COLUMNS)
     pairs_out = _write_csv(output_dir / "paired_vs_pure_acs.csv", pairs,
@@ -731,7 +813,7 @@ def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None, *,
             f"one sensitivity bundle is one checkpoint; found {checkpoints} "
             f"/ {hashes}: {root}")
     analysis_manifest = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": SCHEMA_VERSIONS[criterion],
         "source_bundle": os.path.relpath(root, output_dir),
         "source_run_id": manifest.get("run_id"),
         "source_fingerprint": manifest.get("fingerprint"),
@@ -755,10 +837,13 @@ def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None, *,
         "outputs": {name: os.path.relpath(path, output_dir)
                     for name, path in outputs.items()},
     }
+    if criterion != MAIN_C2_V1_ID:
+        # ``protocol`` stays the collection protocol; this is the judgment.
+        analysis_manifest["criterion"] = criterion_metadata(criterion)
     manifest_path = output_dir / "sensitivity_effort_manifest.json"
     atomic_write_json(manifest_path, analysis_manifest)
-    return {
-        "schema_version": SCHEMA_VERSION,
+    result = {
+        "schema_version": SCHEMA_VERSIONS[criterion],
         "arm": arm,
         "output_dir": str(output_dir),
         "manifest": str(manifest_path),
@@ -770,6 +855,9 @@ def run_from_bundle(run: os.PathLike, output: Optional[os.PathLike] = None, *,
         "event_aligned_rows": len(event_rows),
         "outputs": outputs,
     }
+    if criterion != MAIN_C2_V1_ID:
+        result["criterion"] = criterion
+    return result
 
 
 # ----------------------------------------------------------------- compare
@@ -796,15 +884,33 @@ def _require_single_checkpoint(name: str, rows: Sequence[Mapping[str, Any]]) -> 
             f"slice the episode CSV to one checkpoint per arm")
 
 
+def _require_criterion(loaded: Mapping[str, Sequence[Mapping[str, Any]]],
+                       criterion: str) -> None:
+    """Every arm must be judged under ``criterion``; no column means V1."""
+    found = {name: sorted({str(row.get("criterion_id") or MAIN_C2_V1_ID)
+                           for row in rows})
+             for name, rows in loaded.items()}
+    mixed = sorted({value for values in found.values() for value in values})
+    if len(mixed) > 1:
+        raise ValueError(f"refusing to mix C2 criteria across arm rows: {found}")
+    if mixed and mixed[0] != criterion:
+        raise ValueError(f"the arms are judged under {mixed[0]}, not the "
+                         f"requested {criterion}")
+
+
 def run_compare(arms: Dict[str, Path], out: os.PathLike,
-                exclude_settings: Sequence[str] = DEFAULT_COMPARE_EXCLUSIONS
-                ) -> Dict[str, Any]:
+                exclude_settings: Sequence[str] = DEFAULT_COMPARE_EXCLUSIONS,
+                *, criterion: str = DEFAULT_EVAL_CRITERION) -> Dict[str, Any]:
     """Put the arms' per-setting effort side by side, with provenance.
 
     The arms are different checkpoints, so nothing here is a controlled
     comparison and no cross-arm delta or percent-change column is emitted; each
-    row carries the arm, run and checkpoint that produced it.
+    row carries the arm, run and checkpoint that produced it.  Every arm must
+    have been judged under ``criterion`` (an episode CSV without
+    ``criterion_id`` is main_c2_v1).
     """
+    if criterion not in CRITERIA:
+        raise ValueError(f"unknown C2 criterion: {criterion!r}")
     out = Path(out).expanduser().resolve()
     loaded = {name: _typed_episode_rows(Path(path)) for name, path in arms.items()}
     for name, rows in loaded.items():
@@ -813,6 +919,8 @@ def run_compare(arms: Dict[str, Path], out: os.PathLike,
         _require_single_checkpoint(name, rows)
         for row in rows:
             row["arm"] = name
+    _require_criterion(loaded, criterion)
+    _refuse_other_criterion(out, "compare_manifest.json", criterion)
 
     summaries = {name: summarize_by_setting(rows) for name, rows in loaded.items()}
     arm_settings = {name: {str(row["setting_id"]) for row in rows}
@@ -868,11 +976,12 @@ def run_compare(arms: Dict[str, Path], out: os.PathLike,
         "excluded_settings_csv": str(_write_csv(
             out / "excluded_settings.csv", excluded_rows, EXCLUDED_COLUMNS)),
     }
-    figures, scales = create_compare_figures(cross_rows, out / "figures")
+    figures, scales = create_compare_figures(cross_rows, out / "figures",
+                                             criterion=criterion)
     outputs["figures"] = [str(path) for path in figures]
 
     compare_manifest = {
-        "schema_version": COMPARE_SCHEMA_VERSION,
+        "schema_version": COMPARE_SCHEMA_VERSIONS[criterion],
         "arms": {name: str(Path(path)) for name, path in arms.items()},
         "controlled_comparison": False,
         "reason": (NOT_CONTROLLED_NOTE if len(arms) > 1
@@ -889,9 +998,11 @@ def run_compare(arms: Dict[str, Path], out: os.PathLike,
                            else [os.path.relpath(item, out) for item in value])
                     for name, value in outputs.items()},
     }
+    if criterion != MAIN_C2_V1_ID:
+        compare_manifest["criterion"] = criterion_metadata(criterion)
     manifest_path = out / "compare_manifest.json"
     atomic_write_json(manifest_path, compare_manifest)
-    return {
+    result = {
         "out": str(out),
         "arms": sorted(loaded),
         "controlled_comparison": False,
@@ -903,6 +1014,9 @@ def run_compare(arms: Dict[str, Path], out: os.PathLike,
         "manifest": str(manifest_path),
         "outputs": outputs,
     }
+    if criterion != MAIN_C2_V1_ID:
+        result["criterion"] = criterion
+    return result
 
 
 def _factor_axes(rows: Sequence[Mapping[str, Any]]) -> List[str]:
@@ -947,7 +1061,9 @@ def _choose_yscale(values: Iterable[float]) -> str:
 
 
 def create_compare_figures(cross_rows: Sequence[Mapping[str, Any]],
-                           figure_dir: Path) -> Tuple[List[Path], Dict[str, str]]:
+                           figure_dir: Path, *,
+                           criterion: str = MAIN_C2_V1_ID
+                           ) -> Tuple[List[Path], Dict[str, str]]:
     """One panel per factor axis, one series per arm, caveat in the title."""
     import matplotlib
     matplotlib.use("Agg", force=True)
@@ -960,6 +1076,7 @@ def create_compare_figures(cross_rows: Sequence[Mapping[str, Any]],
     acs_styles = ("--", ":", "-.")
     written, scales = [], {}
     for filename, metric, label in FIGURES:
+        label = label.replace("main C2", C2_LABELS[criterion])
         columns = min(3, max(1, len(factors)))
         rows_count = int(np.ceil(len(factors) / columns)) if factors else 1
         figure, axes = plt.subplots(rows_count, columns, squeeze=False,
@@ -1066,14 +1183,18 @@ def build_parser() -> argparse.ArgumentParser:
         "compute", help="derive the effort tables of one sensitivity bundle")
     compute.add_argument("--run", required=True, type=Path,
                          help="sensitivity bundle directory or its manifest.json")
-    compute.add_argument("--output", type=Path,
-                         help="default: <bundle>/analysis/control_effort")
+    compute.add_argument("--output", "--out", dest="output", type=Path,
+                         help=("default: <bundle>/analysis/"
+                               "control_effort[_c2eval]"))
     compute.add_argument("--arm", help="arm label recorded on every row")
     compute.add_argument("--no-event-aligned", action="store_true",
                          help="skip event_aligned.csv")
     compute.add_argument("--settings", type=_comma_strings)
     compute.add_argument("--policies", type=_comma_strings)
     compute.add_argument("--seeds", type=_seed_range, metavar="A-B|A,B,C")
+    compute.add_argument("--criterion", choices=tuple(CRITERIA),
+                         default=DEFAULT_EVAL_CRITERION,
+                         help="C2 criterion to judge under (default: %(default)s)")
 
     compare = commands.add_parser(
         "compare", help="put arms side by side; never a controlled comparison")
@@ -1084,6 +1205,10 @@ def build_parser() -> argparse.ArgumentParser:
     compare.add_argument("--exclude-setting", action="append", default=None,
                          metavar="SETTING_ID",
                          help=(f"default: {', '.join(DEFAULT_COMPARE_EXCLUSIONS)}"))
+    compare.add_argument("--criterion", choices=tuple(CRITERIA),
+                         default=DEFAULT_EVAL_CRITERION,
+                         help=("criterion every arm must be judged under "
+                               "(default: %(default)s)"))
     return parser
 
 
@@ -1093,11 +1218,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         result = run_from_bundle(
             args.run, output=args.output, arm=args.arm,
             event_aligned=not args.no_event_aligned, settings=args.settings,
-            policies=args.policies, seeds=args.seeds)
+            policies=args.policies, seeds=args.seeds, criterion=args.criterion)
     else:
         exclusions = (DEFAULT_COMPARE_EXCLUSIONS if args.exclude_setting is None
                       else tuple(args.exclude_setting))
-        result = run_compare(dict(args.arm), args.out, exclusions)
+        result = run_compare(dict(args.arm), args.out, exclusions,
+                             criterion=args.criterion)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0
 

@@ -9,6 +9,14 @@ bundle, never inside the directories the discovery helpers glob.
     python -m eval.rmetrics table --arm dknn=<csv> --arm full_NN=<csv> --out <csv>
     python -m eval.rmetrics figures --arm dknn=<csv> --out <dir>
 
+``compute --criterion`` (default C2-for-eval) selects the C2 judgment behind
+``t_fire``, ``J`` and every effort column anchored at convergence; R1-R6 are
+horizon-anchored and do not depend on it.  The re-judgment checked against the
+stored verdict is always ``main_c2_v1``.  C2-eval output goes to
+``derived_rmetrics_c2eval`` (``<cond>_rmetrics_c2eval`` for knnref), adds the
+``criterion_id``, ``t_detect``, ``stamp_bound`` and maintenance columns, and
+``table``/``figures`` refuse to mix it with V1 input.
+
 Definitions (one episode, T action steps, N active agents):
 
     S_i(t) = { j != i : binary_actions[t, i, j] }        k_i(t) = |S_i(t)|
@@ -36,12 +44,20 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from eval.analysis.control_effort import compute_effort_metrics
+from eval.analysis.control_effort import (C2_LABELS, MAINTENANCE_METRICS,
+                                          compute_effort_metrics,
+                                          maintenance_effort)
 from eval.analysis.core import compute_cutoff_radii
-from eval.protocol import judge_episode_c2
+from eval.protocol import (C2_EVAL_ID, CRITERIA, DEFAULT_EVAL_CRITERION,
+                           MAIN_C2_V1_ID, criterion_metadata, judge_episode,
+                           judge_episode_c2)
 
 
 RMETRICS_SCHEMA = "rmetrics-1.0"
+RMETRICS_SCHEMAS = {MAIN_C2_V1_ID: RMETRICS_SCHEMA,
+                    C2_EVAL_ID: "rmetrics-c2eval-1.0"}
+# Sibling-directory suffix of every C2-eval output location.
+C2EVAL_SUFFIX = "_c2eval"
 WINDOW_STEPS = 300
 CHUNK_STEPS = 512
 SATURATION_RTOL = 1e-6
@@ -119,6 +135,14 @@ def _nanmean(values) -> float:
     if values.size == 0 or not np.isfinite(values).any():
         return float("nan")
     return float(np.nanmean(values))
+
+
+def rows_criterion(rows: Sequence[Dict[str, object]], where: object) -> str:
+    """The one C2 criterion of summary rows; no ``criterion_id`` means V1."""
+    found = {str(row.get("criterion_id") or MAIN_C2_V1_ID) for row in rows}
+    if len(found) > 1:
+        raise ValueError(f"{where}: rows mix C2 criteria {sorted(found)}")
+    return found.pop() if found else MAIN_C2_V1_ID
 
 
 def window_slices(horizon: int, window: int = WINDOW_STEPS) -> Dict[str, slice]:
@@ -252,7 +276,9 @@ def window_summary(arrays: Dict[str, np.ndarray], degrees: np.ndarray,
 
 # ----------------------------------------------------------- effort axis
 def effort_columns(control_inputs: np.ndarray, t_fire: int, dt: float,
-                   speed: float, u_max: float) -> Dict[str, float]:
+                   speed: float, u_max: float,
+                   maintenance: bool = False) -> Dict[str, float]:
+    """Effort columns to ``t_fire``; ``maintenance`` adds the post-C2 means."""
     metrics, temporal = compute_effort_metrics(control_inputs, t_fire, dt, speed)
     control = np.asarray(control_inputs, dtype=np.float64)
     horizon = int(control.shape[0])
@@ -270,6 +296,8 @@ def effort_columns(control_inputs: np.ndarray, t_fire: int, dt: float,
         raise ValueError(
             "control magnitude {:.9g} exceeds the configured cap {:.9g}".format(
                 float(np.abs(control).max()), float(u_max)))
+    if maintenance:
+        metrics.update(maintenance_effort(temporal["l1_rate"], l2_rate, t_fire))
     return metrics
 
 
@@ -473,10 +501,12 @@ def discover_knnref(source: Path, out_root: Path, arm: Optional[str],
     return sources
 
 
-def default_out_root(kind: str, source: Path) -> Path:
+def default_out_root(kind: str, source: Path,
+                     criterion: str = DEFAULT_EVAL_CRITERION) -> Path:
+    suffix = "" if criterion == MAIN_C2_V1_ID else C2EVAL_SUFFIX
     if kind == "knnref":
-        return source.parent / f"{source.name}_rmetrics"
-    return source / DERIVED_DIRNAME
+        return source.parent / f"{source.name}_rmetrics{suffix}"
+    return source / f"{DERIVED_DIRNAME}{suffix}"
 
 
 DISCOVERY = {
@@ -488,11 +518,12 @@ DISCOVERY = {
 
 # --------------------------------------------------------------- one episode
 def post_c2_min_pair(min_pair: np.ndarray, t_fire: int, success: int) -> float:
-    """Minimum pairwise distance from the C2 declaration onward.
+    """Minimum pairwise distance from the convergence state onward.
 
-    ``min_pair`` has one entry per state (T+1); ``t_fire`` is the state index
-    at which the judge first declared C2.  NaN when the episode never reached
-    C2, so this column is success-gated by construction (the full-horizon
+    ``min_pair`` has one entry per state (T+1); ``t_fire`` is the convergence
+    state index under the row's criterion (V1: where the judge first declared
+    C2; C2-eval: the onset t_c).  NaN when the episode never reached C2, so
+    this column is success-gated by construction (the full-horizon
     ``min_pair_min`` is not).
     """
     if int(success) != 1 or int(t_fire) < 0:
@@ -504,6 +535,9 @@ def post_c2_min_pair(min_pair: np.ndarray, t_fire: int, success: int) -> float:
 def process_episode(spec: Dict[str, object]) -> Dict[str, object]:
     path = Path(spec["path"])
     kind = str(spec["kind"])
+    criterion = str(spec.get("criterion", DEFAULT_EVAL_CRITERION))
+    if criterion not in CRITERIA:
+        raise ValueError(f"unknown C2 criterion: {criterion!r}")
     reference = dict(spec.get("reference") or {})
     with np.load(path, allow_pickle=True) as handle:
         payload = {key: handle[key] for key in handle.files}
@@ -520,10 +554,14 @@ def process_episode(spec: Dict[str, object]) -> Dict[str, object]:
 
     arrays, degrees, boundary_gap = selection_arrays(states, masks, r0)
 
-    judgment = judge_episode_c2(
-        payload["phi"], payload["s_ent"], payload["n_comp_r0"],
-        payload["reward"])
-    _check_judgment(kind, judgment, payload, reference)
+    # The stored verdict is V1, so the fatal re-judgment check stays V1; the
+    # row is judged under the selected criterion only after it passes.
+    series = (payload["phi"], payload["s_ent"], payload["n_comp_r0"],
+              payload["reward"])
+    verdict_v1 = judge_episode_c2(*series)
+    _check_judgment(kind, verdict_v1, payload, reference)
+    judgment = (verdict_v1 if criterion == MAIN_C2_V1_ID
+                else judge_episode(criterion, *series))
 
     row: Dict[str, object] = {
         "kind": kind, "arm": spec["arm"], "run_id": spec["run_id"],
@@ -537,9 +575,13 @@ def process_episode(spec: Dict[str, object]) -> Dict[str, object]:
             int(judgment["success"])),
         "r0": r0, "dt": dt, "speed": speed, "u_max_used": u_max,
     }
+    if criterion != MAIN_C2_V1_ID:
+        row.update(criterion_id=criterion,
+                   t_detect=int(judgment["t_detect"]),
+                   stamp_bound=judgment["stamp_bound"])
     row.update(window_summary(arrays, degrees, num_agents))
     row.update(effort_columns(controls, int(judgment["t_fire"]), dt, speed,
-                              u_max))
+                              u_max, maintenance=criterion != MAIN_C2_V1_ID))
 
     fixed_k = reference.get("fixed_k")
     rank_faithful = _selection_is_rank_faithful(
@@ -552,14 +594,18 @@ def process_episode(spec: Dict[str, object]) -> Dict[str, object]:
     if full_coupling and not acs_checks(arrays, degrees, num_agents):
         raise ValueError(
             "full-coupling arm violates the degenerate ACS-FC values: " + str(path))
+    # The reference CSV holds V1 effort, so it is compared with V1 effort.
+    effort_v1 = (row if criterion == MAIN_C2_V1_ID else compute_effort_metrics(
+        controls, int(verdict_v1["t_fire"]), dt, speed)[0])
     checks["check_effort_matches_control_effort_csv"] = _check_effort_reference(
-        row, reference.get("effort"))
+        effort_v1, reference.get("effort"))
     row.update(checks)
 
     out_path = Path(spec["out_path"])
     out_path.parent.mkdir(parents=True, exist_ok=True)
     derived_meta = {
-        "schema": RMETRICS_SCHEMA, "source_path": str(path), "kind": kind,
+        "schema": RMETRICS_SCHEMAS[criterion], "source_path": str(path),
+        "kind": kind,
         "arm": spec["arm"], "policy": spec["policy"], "seed": spec["seed"],
         "num_agents": num_agents, "horizon": horizon,
         "r0": r0, "dt": dt, "speed": speed, "u_max_used": u_max,
@@ -567,6 +613,8 @@ def process_episode(spec: Dict[str, object]) -> Dict[str, object]:
                     for name, w in window_slices(horizon).items()},
         "k0_convention": "nan",
     }
+    if criterion != MAIN_C2_V1_ID:
+        derived_meta["criterion"] = criterion_metadata(criterion)
     np.savez_compressed(
         out_path, meta=json.dumps(derived_meta, sort_keys=True),
         **{key: arrays[key] for key in ARRAY_KEYS})
@@ -601,6 +649,7 @@ def _check_judgment(kind: str, judgment, payload, reference) -> None:
 
 
 def _check_effort_reference(row, reference) -> object:
+    """Compare V1 effort (to the V1 firing index) with the stored V1 CSV row."""
     if not reference:
         return ""
     for column in ("l1_integral_to_c2", "l2_energy_to_c2", "full_mean_abs",
@@ -617,15 +666,27 @@ def _check_effort_reference(row, reference) -> object:
 
 
 # ----------------------------------------------------------------- compute
-def write_summary(rows: List[Dict[str, object]], path: Path) -> Path:
+def summary_columns(criterion: str = MAIN_C2_V1_ID) -> List[str]:
+    """Summary CSV columns; only C2-eval adds its judgment/maintenance ones."""
+    c2eval = criterion != MAIN_C2_V1_ID
     columns = ["kind", "arm", "run_id", "num_agents", "policy", "seed",
-               "source_path", "t_fire", "success", "J", "min_pair_min",
-               "min_pair_min_post_c2", "r0", "dt", "speed", "u_max_used"]
+               "source_path"]
+    columns.extend(["criterion_id"] if c2eval else [])
+    columns.extend(["t_fire", "success", "J"])
+    columns.extend(["t_detect", "stamp_bound"] if c2eval else [])
+    columns.extend(["min_pair_min", "min_pair_min_post_c2", "r0", "dt",
+                    "speed", "u_max_used"])
     for window in WINDOW_NAMES:
         columns.extend(f"{name}_{window}" for name in R_COLUMNS)
     columns.extend(EFFORT_COLUMNS)
     columns.extend(["rms_to_c2_or_horizon", "sat_frac_to_c2", "sat_frac_full"])
+    columns.extend(MAINTENANCE_METRICS if c2eval else [])
     columns.extend(CHECK_COLUMNS)
+    return columns
+
+
+def write_summary(rows: List[Dict[str, object]], path: Path) -> Path:
+    columns = summary_columns(rows_criterion(rows, path))
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="", encoding="utf-8") as stream:
         writer = csv.DictWriter(stream, fieldnames=columns,
@@ -638,16 +699,36 @@ def write_summary(rows: List[Dict[str, object]], path: Path) -> Path:
     return path
 
 
+def _refuse_other_criterion(out_root: Path, criterion: str,
+                            v1_root: Path) -> None:
+    """Keep the outputs of the two criteria in separate directories."""
+    if criterion != MAIN_C2_V1_ID and out_root == v1_root:
+        raise ValueError(
+            f"{criterion} outputs must not go to the V1 location {v1_root}")
+    summary = out_root / SUMMARY_NAME
+    if summary.is_file():
+        found = rows_criterion(_csv_rows(summary), summary)
+        if found != criterion:
+            raise ValueError(
+                f"{out_root} holds {found} outputs; refusing to write "
+                f"{criterion} outputs there")
+
+
 def run_compute(kind: str, source: Path, out: Optional[Path],
                 arm: Optional[str], workers: int,
-                max_turn_rate: Optional[float]) -> Dict[str, object]:
+                max_turn_rate: Optional[float],
+                criterion: str = DEFAULT_EVAL_CRITERION) -> Dict[str, object]:
+    if criterion not in CRITERIA:
+        raise ValueError(f"unknown C2 criterion: {criterion!r}")
     source = Path(source).expanduser().resolve()
     out_root = (Path(out).expanduser().resolve() if out is not None
-                else default_out_root(kind, source))
+                else default_out_root(kind, source, criterion))
+    _refuse_other_criterion(out_root, criterion,
+                            default_out_root(kind, source, MAIN_C2_V1_ID))
     sources = DISCOVERY[kind](source, out_root, arm, max_turn_rate)
     if not sources:
         raise ValueError(f"no episodes found under {source}")
-    specs = [item.as_dict() for item in sources]
+    specs = [dict(item.as_dict(), criterion=criterion) for item in sources]
     if int(workers) > 1 and len(specs) > 1:
         import multiprocessing as mp
 
@@ -661,11 +742,14 @@ def run_compute(kind: str, source: Path, out: Optional[Path],
         name: sum(1 for row in rows if row[name] is False)
         for name in CHECK_COLUMNS
     }
-    return {
+    result = {
         "kind": kind, "source": str(source), "out": str(out_root),
         "episodes": len(rows), "summary": str(summary_path),
         "check_failures": {k: v for k, v in failures.items() if v},
     }
+    if criterion != MAIN_C2_V1_ID:
+        result["criterion"] = criterion
+    return result
 
 
 # ------------------------------------------------------------------- table
@@ -683,14 +767,18 @@ def _median_iqr(values: Sequence[float]) -> Tuple[float, float, float, int]:
 IDENTITY_COLUMNS = ("kind", "arm", "run_id", "policy", "seed", "source_path",
                     "num_agents", "success")
 CONSTANT_COLUMNS = ("r0", "dt", "speed", "u_max_used")
+# C2-eval labels, not quantities.
+LABEL_COLUMNS = ("criterion_id", "stamp_bound")
 # Columns that only mean something when the episode reached C2.  The judge
-# stores ``t_fire = -1`` for failures and every collection lane filters on
-# ``success == 1`` before summarising it; the table path must do the same.
-SUCCESS_GATED_COLUMNS = ("t_fire",)
+# stores ``t_fire = -1`` (and C2-eval ``t_detect = -1``) for failures and every
+# collection lane filters on ``success == 1`` before summarising it; the table
+# path must do the same.
+SUCCESS_GATED_COLUMNS = ("t_fire", "t_detect")
 
 
 def _table_metrics(rows: List[Dict[str, str]]) -> List[str]:
-    skip = set(CHECK_COLUMNS) | set(IDENTITY_COLUMNS) | set(CONSTANT_COLUMNS)
+    skip = (set(CHECK_COLUMNS) | set(IDENTITY_COLUMNS) | set(CONSTANT_COLUMNS)
+            | set(LABEL_COLUMNS))
     return [name for name in rows[0] if name not in skip]
 
 
@@ -722,14 +810,26 @@ def _require_single_cell(name: str, rows: Sequence[Dict[str, str]]) -> None:
             f"{cells}; slice the summary CSV to one cell per arm")
 
 
+def _arms_criterion(arms: Dict[str, Path],
+                    loaded: Dict[str, List[Dict[str, str]]]) -> str:
+    """The one criterion shared by every arm CSV; mixing them is an error."""
+    criteria = {name: rows_criterion(rows, arms[name])
+                for name, rows in loaded.items()}
+    if len(set(criteria.values())) > 1:
+        raise ValueError(f"arms mix C2 criteria: {criteria}")
+    return next(iter(criteria.values()), MAIN_C2_V1_ID)
+
+
 def run_table(arms: Dict[str, Path], pairs: Sequence[Tuple[str, str]],
               out: Path) -> Dict[str, object]:
+    """Median/IQR table; a C2-eval table says so in its rows and file name."""
     loaded = {name: _csv_rows(path) for name, path in arms.items()}
     for name, rows in loaded.items():
         if not rows:
             raise ValueError(f"arm {name} has no rows")
     for name, rows in loaded.items():
         _require_single_cell(name, rows)
+    criterion = _arms_criterion(arms, loaded)
     metrics = _table_metrics(next(iter(loaded.values())))
 
     def numeric(rows, column):
@@ -774,16 +874,25 @@ def run_table(arms: Dict[str, Path], pairs: Sequence[Tuple[str, str]],
                 "iqr": q3 - q1, "n": count,
             })
     out = Path(out).expanduser().resolve()
+    fieldnames = ["comparison", "arm", "other", "metric", "median", "q1", "q3",
+                  "iqr", "n"]
+    if criterion != MAIN_C2_V1_ID:
+        if "c2eval" not in out.name:
+            out = out.with_name(f"{out.stem}{C2EVAL_SUFFIX}{out.suffix}")
+        fieldnames.insert(0, "criterion_id")
+        records = [{"criterion_id": criterion, **record} for record in records]
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=[
-            "comparison", "arm", "other", "metric", "median", "q1", "q3",
-            "iqr", "n"])
+        writer = csv.DictWriter(stream, fieldnames=fieldnames)
         writer.writeheader()
         writer.writerows(records)
-    return {"out": str(out), "rows": len(records), "arms": sorted(loaded),
-            "cells": {name: _arm_cells(rows)[0] for name, rows in loaded.items()},
-            "matched_pairs": matched}
+    result = {"out": str(out), "rows": len(records), "arms": sorted(loaded),
+              "cells": {name: _arm_cells(rows)[0]
+                        for name, rows in loaded.items()},
+              "matched_pairs": matched}
+    if criterion != MAIN_C2_V1_ID:
+        result["criterion"] = criterion
+    return result
 
 
 # ----------------------------------------------------------------- figures
@@ -861,8 +970,11 @@ def run_figures(arms: Dict[str, Path], out: Path) -> Dict[str, object]:
     import matplotlib.pyplot as plt
 
     out = Path(out).expanduser().resolve()
-    out.mkdir(parents=True, exist_ok=True)
     loaded = {name: _csv_rows(path) for name, path in arms.items()}
+    criterion = _arms_criterion(arms, loaded)
+    # V1 keeps its historical wording; C2-eval names itself on the figure.
+    c2_label = "C2" if criterion == MAIN_C2_V1_ID else C2_LABELS[criterion]
+    out.mkdir(parents=True, exist_ok=True)
     written = []
 
     # (1) rank-selection curves against the same-k nearest projection
@@ -918,11 +1030,12 @@ def run_figures(arms: Dict[str, Path], out: Path) -> Dict[str, object]:
                      label=f"{name} (n={drawn}/{total})")
         if drawn != total:
             omitted.append(f"{name} {total - drawn}")
-    axis.set_xlabel("t_fire (state index)")
+    axis.set_xlabel("t_fire (state index)" if criterion == MAIN_C2_V1_ID
+                    else "t_fire = t_c (state index)")
     axis.set_ylabel("l2_energy_to_c2 (rad^2/s)")
-    axis.set_title("effort to C2 vs time to C2" + (
-        "\nnot plotted, never reached C2: " + ", ".join(omitted)
-        if omitted else "\nall episodes reached C2"))
+    axis.set_title(f"effort to {c2_label} vs time to {c2_label}" + (
+        f"\nnot plotted, never reached {c2_label}: " + ", ".join(omitted)
+        if omitted else f"\nall episodes reached {c2_label}"))
     axis.legend(fontsize=8)
     figure.tight_layout()
     path = out / "effort_vs_t_fire.png"
@@ -965,7 +1078,10 @@ def run_figures(arms: Dict[str, Path], out: Path) -> Dict[str, object]:
     plt.close(figure)
     written.append(path)
 
-    return {"out": str(out), "figures": [str(item) for item in written]}
+    result = {"out": str(out), "figures": [str(item) for item in written]}
+    if criterion != MAIN_C2_V1_ID:
+        result["criterion"] = criterion
+    return result
 
 
 # --------------------------------------------------------------------- cli
@@ -1001,7 +1117,13 @@ def build_parser() -> argparse.ArgumentParser:
         "compute", help="derive per-episode metrics from stored raw arrays")
     compute.add_argument("--kind", required=True, choices=KINDS)
     compute.add_argument("--source", required=True, type=Path)
-    compute.add_argument("--out", type=Path)
+    compute.add_argument(
+        "--out", type=Path,
+        help=("output root (default: <source>/derived_rmetrics[_c2eval], "
+              "knnref: <cond>_rmetrics[_c2eval] beside the source)"))
+    compute.add_argument(
+        "--criterion", choices=tuple(CRITERIA), default=DEFAULT_EVAL_CRITERION,
+        help="C2 criterion behind t_fire, J and effort (default: %(default)s)")
     compute.add_argument("--arm")
     compute.add_argument("--workers", type=int, default=1)
     compute.add_argument("--max-turn-rate", type=float)
@@ -1025,7 +1147,8 @@ def main(argv=None) -> int:
     args = parser.parse_args(argv)
     if args.command == "compute":
         result = run_compute(args.kind, args.source, args.out, args.arm,
-                             args.workers, args.max_turn_rate)
+                             args.workers, args.max_turn_rate,
+                             criterion=args.criterion)
     elif args.command == "table":
         result = run_table(dict(args.arm), args.pairs, args.out)
     else:

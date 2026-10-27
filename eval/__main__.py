@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 from eval.defaults import DEFAULT_CHECKPOINT
+from eval.protocol import CRITERIA, DEFAULT_EVAL_CRITERION
 from utils.paths import repo_path
 
 
@@ -103,6 +104,13 @@ def _resolve_vmax(tokens, ranking_types):
                 ranking, ", ".join(ranking_types)))
         mapping[(num_agents, ranking)] = value
     return mapping
+
+
+def _add_criterion(parser, help_text="C2 criterion to judge under"):
+    parser.add_argument(
+        "--criterion", choices=tuple(CRITERIA), default=DEFAULT_EVAL_CRITERION,
+        help=help_text + " (default: %(default)s; main_c2_v1 reproduces the "
+                         "recorded outputs)")
 
 
 def _parser():
@@ -202,8 +210,8 @@ def _parser():
         help="post-hoc L1/peak/saturation control effort (L2 is not recorded)")
     sensitivity_effort.add_argument("--run", required=True, type=Path)
     sensitivity_effort.add_argument(
-        "--output", type=Path,
-        help="default: <bundle>/analysis/control_effort")
+        "--output", "--out", dest="output", type=Path,
+        help="default: <bundle>/analysis/control_effort[_c2eval]")
     sensitivity_effort.add_argument(
         "--arm", help="arm label recorded on every emitted row")
     sensitivity_effort.add_argument(
@@ -212,6 +220,7 @@ def _parser():
     sensitivity_effort.add_argument("--settings", type=_comma_strings)
     sensitivity_effort.add_argument("--policies", type=_comma_strings)
     sensitivity_effort.add_argument("--seeds", help="A-B or comma list")
+    _add_criterion(sensitivity_effort)
 
     sensitivity_effort_compare = sensitivity_commands.add_parser(
         "effort-compare",
@@ -224,6 +233,8 @@ def _parser():
     sensitivity_effort_compare.add_argument(
         "--exclude-setting", action="append", metavar="SETTING_ID",
         help="repeatable; replaces the default exclusion list")
+    _add_criterion(sensitivity_effort_compare,
+                   "C2 criterion every arm must be judged under")
 
     validate = subparsers.add_parser("validate", help="validate a population bundle")
     validate.add_argument("--run", required=True, type=Path)
@@ -285,12 +296,35 @@ def _parser():
     control = subparsers.add_parser("control-effort", help="main-C2 L1/L2 effort analysis")
     control.add_argument("--run", required=True, type=Path)
     control.add_argument(
-        "--output",
+        "--output", "--out", dest="output",
         type=Path,
-        help=("default: canonical bundle analysis/control_effort; required "
-              "outside a legacy/noncanonical input"),
+        help=("default: canonical bundle analysis/control_effort[_c2eval]; "
+              "required outside a legacy/noncanonical input"),
     )
     control.add_argument("--animations", action="store_true")
+    _add_criterion(control)
+
+    rejudge = subparsers.add_parser(
+        "rejudge",
+        help=("re-judge a stored lane under a C2 criterion into a separate "
+              "output root (stored files are never written)"))
+    rejudge.add_argument(
+        "lane", choices=("population", "sensitivity", "c2", "knnref"))
+    rejudge.add_argument(
+        "--source", required=True, type=Path,
+        help=("population/sensitivity/c2 bundle directory, or a run_knn_refs "
+              "output directory for knnref"))
+    rejudge.add_argument(
+        "--out", required=True, type=Path,
+        help=("output root; summaries mirror the bundle layout "
+              "(summaries/, analysis/, eval/, knnref/)"))
+    _add_criterion(rejudge)
+    rejudge.add_argument(
+        "--label", type=_run_id,
+        help="c2 only: write eval/<LABEL>_summary.csv (default: the lane label)")
+    rejudge.add_argument(
+        "--conditions", type=_comma_strings,
+        help="knnref only: comma list such as k12_L250_N20 (default: all)")
     return parser
 
 
@@ -396,7 +430,8 @@ def main(argv=None):
             result = run_from_bundle(
                 args.run, output=args.output, arm=args.arm,
                 event_aligned=not args.no_event_aligned,
-                settings=args.settings, policies=args.policies, seeds=seeds)
+                settings=args.settings, policies=args.policies, seeds=seeds,
+                criterion=args.criterion)
             print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
             return 0
         if args.sensitivity_command == "effort-compare":
@@ -405,7 +440,8 @@ def main(argv=None):
             exclusions = (
                 DEFAULT_COMPARE_EXCLUSIONS if args.exclude_setting is None
                 else tuple(args.exclude_setting))
-            result = run_compare(dict(args.arm), args.out, exclusions)
+            result = run_compare(dict(args.arm), args.out, exclusions,
+                                 criterion=args.criterion)
             print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
             return 0
         raise AssertionError(args.sensitivity_command)
@@ -447,8 +483,16 @@ def main(argv=None):
     if args.command == "control-effort":
         from eval.analysis.control_effort import run_from_bundle
         outputs = run_from_bundle(args.run, output=args.output,
-                                  animations=args.animations)
+                                  animations=args.animations,
+                                  criterion=args.criterion)
         print(json.dumps(outputs, indent=2, sort_keys=True, allow_nan=False))
+        return 0
+
+    if args.command == "rejudge":
+        from eval.rejudge import rejudge
+        result = rejudge(args.lane, args.source, args.out, args.criterion,
+                         label=args.label, conditions=args.conditions)
+        print(json.dumps(result, indent=2, sort_keys=True, allow_nan=False))
         return 0
     raise AssertionError(args.command)
 

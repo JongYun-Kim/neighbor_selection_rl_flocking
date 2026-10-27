@@ -6,8 +6,10 @@ on the same scale as the population lane's (``PopulationParity``), every
 contract violation raises instead of warning (``EpisodeGuards``), and no L2 or
 RMS column can reappear anywhere (``NoL2Columns``).  ``UnifiedCliWiring`` pins
 that ``python -m eval sensitivity effort`` reaches the same functions as the
-module's own CLI.  Each test builds its own tiny bundle; the two checks against
-the recorded lanes skip when the archive is absent.
+module's own CLI.  ``CriterionSelection`` pins the C2-for-eval default beside
+the explicit ``main_c2_v1`` path, which reproduces the recorded outputs.  Each
+test builds its own tiny bundle; the two checks against the recorded lanes skip
+when the archive is absent.
 """
 import contextlib
 import csv
@@ -23,7 +25,8 @@ import numpy as np
 
 from eval.analysis import control_effort, sensitivity_effort as se
 from eval.artifacts import canonical_json, load_episode
-from eval.protocol import judge_episode_c2
+from eval.protocol import (C2_EVAL_ID, DEFAULT_EVAL_CRITERION, MAIN_C2_V1_ID,
+                           criterion_metadata, judge_episode_c2)
 
 
 HORIZON = 400
@@ -254,7 +257,8 @@ class EpisodeGuards(unittest.TestCase):
 
     def test_a_well_formed_episode_is_accepted(self):
         path, _, _ = _write_episode(self.root / "ok.npz")
-        row = se.analyze_sparse_episode(path, arm="unit")["row"]
+        row = se.analyze_sparse_episode(path, arm="unit",
+                                        criterion=MAIN_C2_V1_ID)["row"]
         self.assertEqual((row["t_fire"], row["success"], row["nonconverged"]),
                          (299, 1, 0))
         self.assertEqual(row["arm"], "unit")
@@ -291,9 +295,11 @@ class EpisodeGuards(unittest.TestCase):
     def test_a_stored_outcome_the_judge_does_not_reproduce_is_refused(self):
         path, _, _ = _write_episode(self.root / "judge.npz",
                                     outcome={"t_fire": 123})
-        with self.assertRaisesRegex(ValueError, "disagrees with the stored"):
-            se.analyze_sparse_episode(path)
-        row = se.analyze_sparse_episode(path, recompute_judgment=False)["row"]
+        for criterion in (MAIN_C2_V1_ID, C2_EVAL_ID):
+            with self.assertRaisesRegex(ValueError, "disagrees with the stored"):
+                se.analyze_sparse_episode(path, criterion=criterion)
+        row = se.analyze_sparse_episode(path, recompute_judgment=False,
+                                        criterion=MAIN_C2_V1_ID)["row"]
         self.assertEqual(row["t_fire"], 123)
 
     def test_a_truncated_series_is_refused(self):
@@ -364,7 +370,8 @@ class BundleRun(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.root = _build_bundle(Path(self.tmp.name) / "bundle")
         self.out = Path(self.tmp.name) / "out"
-        self.result = se.run_from_bundle(self.root, self.out, arm="unit")
+        self.result = se.run_from_bundle(self.root, self.out, arm="unit",
+                                         criterion=MAIN_C2_V1_ID)
 
     def test_counts_and_outputs(self):
         self.assertEqual(self.result["episodes"], 12)
@@ -410,8 +417,10 @@ class BundleRun(unittest.TestCase):
             writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
-        with self.assertRaisesRegex(ValueError, "summaries/episodes.csv"):
-            se.run_from_bundle(self.root, self.out / "again", arm="unit")
+        for criterion in (MAIN_C2_V1_ID, C2_EVAL_ID):
+            with self.assertRaisesRegex(ValueError, "summaries/episodes.csv"):
+                se.run_from_bundle(self.root, self.out / criterion, arm="unit",
+                                   criterion=criterion)
 
     def test_paired_rows_assert_the_shared_initial_state(self):
         rows = _read_rows(self.out / "paired_vs_pure_acs.csv")
@@ -559,11 +568,13 @@ class UnifiedCliWiring(unittest.TestCase):
         out = self.base / "cli-out"
         code, result = self._run([
             "sensitivity", "effort", "--run", str(self.root),
-            "--output", str(out), "--arm", "unit", "--seeds", "0,1,2"])
+            "--output", str(out), "--arm", "unit", "--seeds", "0,1,2",
+            "--criterion", MAIN_C2_V1_ID])
         self.assertEqual(code, 0)
         self.assertEqual((result["episodes"], result["nonconverged"]), (12, 3))
         self.assertEqual(result["schema_version"], se.SCHEMA_VERSION)
-        direct = se.run_from_bundle(self.root, self.base / "direct", arm="unit")
+        direct = se.run_from_bundle(self.root, self.base / "direct", arm="unit",
+                                    criterion=MAIN_C2_V1_ID)
         self.assertEqual(
             (out / "episode_sensitivity_effort.csv").read_text(),
             (self.base / "direct" / "episode_sensitivity_effort.csv").read_text())
@@ -572,12 +583,133 @@ class UnifiedCliWiring(unittest.TestCase):
         code, compared = self._run([
             "sensitivity", "effort-compare", "--arm",
             f"unit={out / 'episode_sensitivity_effort.csv'}",
-            "--out", str(self.base / "cli-compare")])
+            "--out", str(self.base / "cli-compare"),
+            "--criterion", MAIN_C2_V1_ID])
         self.assertEqual(code, 0)
         self.assertIs(compared["controlled_comparison"], False)
         self.assertEqual(compared["excluded_settings"], [])
         self.assertTrue(
             (self.base / "cli-compare" / "arm_provenance.csv").is_file())
+
+    def test_the_default_criterion_and_out_alias_reach_the_module(self):
+        code, result = self._run([
+            "sensitivity", "effort", "--run", str(self.root),
+            "--out", str(self.base / "c2eval"), "--arm", "unit"])
+        self.assertEqual(code, 0)
+        self.assertEqual(result["criterion"], DEFAULT_EVAL_CRITERION)
+        self.assertEqual(result["output_dir"], str(self.base / "c2eval"))
+        direct = se.run_from_bundle(self.root, self.base / "direct", arm="unit")
+        self.assertEqual(
+            (self.base / "c2eval" / "episode_sensitivity_effort.csv").read_text(),
+            Path(direct["outputs"]["episodes_csv"]).read_text())
+        code, compared = self._run([
+            "sensitivity", "effort-compare", "--arm",
+            f"unit={self.base / 'c2eval' / 'episode_sensitivity_effort.csv'}",
+            "--out", str(self.base / "c2eval-compare")])
+        self.assertEqual((code, compared["criterion"]),
+                         (0, DEFAULT_EVAL_CRITERION))
+
+
+class CriterionSelection(unittest.TestCase):
+    """C2-for-eval rows by default; main_c2_v1 stays the recorded layout."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.base = Path(self.tmp.name)
+
+    @staticmethod
+    def _late_alignment():
+        # phi crosses at 150: main C2 fires at 299 (window end), C2-eval
+        # detects at 199 and stamps the onset at the phi run start, 150.
+        phi = np.full(HORIZON + 1, 0.99, dtype=np.float32)
+        phi[:150] = 0.5
+        return {"phi": phi}
+
+    def test_c2_eval_stamps_the_onset_after_the_v1_check(self):
+        path, _, _ = _write_episode(self.base / "late.npz",
+                                    arrays=self._late_alignment())
+        analysis = se.analyze_sparse_episode(path)
+        row = analysis["row"]
+        self.assertEqual(analysis["main_c2_v1"],
+                         {"t_fire": 299, "success": 1, "J": 149.5})
+        self.assertEqual((row["t_fire"], row["success"], row["t_detect"],
+                          row["stamp_bound"], row["criterion_id"]),
+                         (150, 1, 199, "phi", C2_EVAL_ID))
+        self.assertEqual(row["J"], 75.0)
+        self.assertAlmostEqual(row["t_fire_seconds"], 15.0, places=9)
+        self.assertAlmostEqual(row["l1_integral_to_c2"], 3.0, places=5)
+        self.assertAlmostEqual(row["pre100_mean_abs"], 0.2, places=6)
+        self.assertAlmostEqual(row["post_c2_mean_abs"], 0.2, places=6)
+        v1_row = se.analyze_sparse_episode(path, criterion=MAIN_C2_V1_ID)["row"]
+        self.assertEqual(sorted(v1_row), sorted(se.EPISODE_COLUMNS))
+        self.assertEqual(sorted(row), sorted(se.C2_EVAL_EPISODE_COLUMNS))
+
+    def test_convergence_at_the_initial_state_pads_instead_of_shifting(self):
+        path, _, _ = _write_episode(self.base / "early.npz")
+        analysis = se.analyze_sparse_episode(path)
+        row = analysis["row"]
+        self.assertEqual((row["t_fire"], row["t_detect"], row["stamp_bound"]),
+                         (0, 99, "window"))
+        self.assertEqual((row["J"], row["l1_integral_to_c2"]), (0.0, 0.0))
+        self.assertTrue(math.isnan(row["pre100_mean_abs"]))
+        self.assertTrue(math.isnan(row["mean_abs_to_c2"]))
+        self.assertAlmostEqual(row["post100_mean_abs"], 0.2, places=6)
+        event = {int(item["offset_steps"]): item
+                 for item in se.summarize_event_aligned([analysis])
+                 if item["metric"] == "l1_rate"}
+        self.assertEqual((event[-1]["n"], event[0]["n"], event[1]["n"]),
+                         (0, 0, 1))
+        self.assertAlmostEqual(event[1]["median"], 0.2, places=6)
+
+    def test_the_two_criteria_write_to_separate_directories(self):
+        root = _build_bundle(self.base / "bundle")
+        v1 = se.run_from_bundle(root, criterion=MAIN_C2_V1_ID)
+        c2 = se.run_from_bundle(root)
+        self.assertEqual(Path(v1["output_dir"]),
+                         root / "analysis" / "control_effort")
+        self.assertEqual(Path(c2["output_dir"]),
+                         root / "analysis" / "control_effort_c2eval")
+        with self.assertRaisesRegex(ValueError, "V1 location"):
+            se.run_from_bundle(root, root / "analysis" / "control_effort")
+        with self.assertRaisesRegex(ValueError, "holds c2_eval_w100_start"):
+            se.run_from_bundle(root, c2["output_dir"], criterion=MAIN_C2_V1_ID)
+
+        v1_manifest = json.loads(Path(v1["manifest"]).read_text())
+        c2_manifest = json.loads(Path(c2["manifest"]).read_text())
+        self.assertNotIn("criterion", v1_manifest)
+        self.assertEqual(v1_manifest["schema_version"], se.SCHEMA_VERSION)
+        self.assertEqual(c2_manifest["criterion"],
+                         criterion_metadata(C2_EVAL_ID))
+        self.assertEqual(c2_manifest["schema_version"],
+                         se.SCHEMA_VERSIONS[C2_EVAL_ID])
+        # the protocol block names the collection protocol, not the judgment
+        self.assertEqual(c2_manifest["protocol"], v1_manifest["protocol"])
+        with Path(v1["outputs"]["episodes_csv"]).open() as stream:
+            self.assertEqual(next(csv.reader(stream)), list(se.EPISODE_COLUMNS))
+        with Path(c2["outputs"]["episodes_csv"]).open() as stream:
+            self.assertEqual(next(csv.reader(stream)),
+                             list(se.C2_EVAL_EPISODE_COLUMNS))
+
+    def test_compare_refuses_arms_judged_under_another_criterion(self):
+        root = _build_bundle(self.base / "bundle")
+        v1 = se.run_from_bundle(root, self.base / "v1", criterion=MAIN_C2_V1_ID)
+        c2 = se.run_from_bundle(root, self.base / "c2")
+        v1_csv = Path(v1["outputs"]["episodes_csv"])
+        c2_csv = Path(c2["outputs"]["episodes_csv"])
+        with self.assertRaisesRegex(ValueError, "mix C2 criteria"):
+            se.run_compare({"a": v1_csv, "b": c2_csv}, self.base / "mixed")
+        with self.assertRaisesRegex(ValueError, "judged under main_c2_v1"):
+            se.run_compare({"a": v1_csv}, self.base / "default")
+        self.assertFalse((self.base / "mixed").exists())
+        v1_result = se.run_compare({"a": v1_csv}, self.base / "cmp-v1",
+                                   criterion=MAIN_C2_V1_ID)
+        c2_result = se.run_compare({"a": c2_csv}, self.base / "cmp-c2")
+        self.assertNotIn("criterion",
+                         json.loads(Path(v1_result["manifest"]).read_text()))
+        self.assertEqual(
+            json.loads(Path(c2_result["manifest"]).read_text())["criterion"],
+            criterion_metadata(C2_EVAL_ID))
 
 
 class NoL2Columns(unittest.TestCase):

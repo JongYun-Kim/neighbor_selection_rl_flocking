@@ -32,6 +32,7 @@ import numpy as np
 import pandas as pd
 
 from utils.paths import repo_path
+from eval.protocol import MAIN_C2_V1_ID
 from eval.stats import wilson, mcnemar, cvar10, paired_dj, _load, pair
 
 DEFAULT_BASE = repo_path("test_results", "eval")
@@ -53,7 +54,17 @@ def load_arm(spec, seed_range, base):
     df = _load(path, seed_range)
     if df is None:
         raise SystemExit(f"missing CSV for arm {name}: {path}")
+    criteria = arm_criteria(df)
+    if len(criteria) > 1:
+        raise SystemExit(f"arm {name} mixes C2 criteria {sorted(criteria)}: {path}")
     return name, df
+
+
+def arm_criteria(df):
+    """C2 criteria of an arm's rows; a summary without criterion_id is V1."""
+    if "criterion_id" not in df:
+        return {MAIN_C2_V1_ID}
+    return set(df.criterion_id.fillna(MAIN_C2_V1_ID).astype(str))
 
 
 def main():
@@ -70,6 +81,10 @@ def main():
 
     lo, hi = (int(x) for x in args.seeds.split("-"))
     arms = dict(load_arm(s, (lo, hi), args.base) for s in args.arm)
+    criteria = set().union(*(arm_criteria(df) for df in arms.values()))
+    if len(criteria) > 1:
+        raise SystemExit(f"arms are judged under different C2 criteria "
+                         f"{sorted(criteria)}; re-judge them alike")
 
     print(f"=== arms @ seeds {lo}-{hi} ===")
     per_arm = []

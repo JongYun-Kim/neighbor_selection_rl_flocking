@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 
 from eval.artifacts import atomic_open
+from eval.protocol import MAIN_C2_V1_ID
 from eval.stats import wilson
 
 
@@ -160,6 +161,12 @@ def _normalize(source, policy_interval_seconds):
         raise ValueError(
             "sensitivity episodes are empty or missing columns {}".format(missing)
         )
+    if "criterion_id" in frame:
+        # Rows without a criterion_id were judged under main C2 (V1).
+        criteria = set(frame.criterion_id.fillna(MAIN_C2_V1_ID).astype(str))
+        if len(criteria) > 1:
+            raise ValueError("sensitivity episodes mix C2 criteria {}".format(
+                sorted(criteria)))
     frame = frame.copy(deep=True)
     for name in ("setting_id", "factor", "mode", "policy", "path"):
         if frame[name].isna().any() or (frame[name].astype(str).str.strip() == "").any():
