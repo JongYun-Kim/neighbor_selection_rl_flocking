@@ -107,12 +107,26 @@ def run_episode(k=None, distance_threshold=None, n_agents=20, max_steps=3000,
     return rollout(baseline, cfg, seed, pos_stride, extra_meta=extra)
 
 
-def rollout(policy, cfg, seed, pos_stride=10, extra_meta=None):
+def rollout(policy, cfg, seed, pos_stride=10, extra_meta=None, *,
+            policy_factory=None, proximity_inclusive=False):
     """Run one fixed-horizon episode with ANY policy callable obs -> (N,N) int
     action (baseline or learned), logging the standard metric series."""
     env = NeighborSelectionFlockingEnv(config_to_env_input(cfg, seed_id=seed))
     env.seed(seed)
     obs = env.reset()
+
+    # Stateful selectors need the env owned by this rollout and a fresh episode
+    # lifecycle. Historical callers keep the original callable-only contract.
+    if policy_factory is not None:
+        if policy is not None:
+            raise ValueError("give policy or policy_factory, not both")
+        policy = policy_factory(env)
+    if policy is None:
+        raise ValueError("a policy callable is required")
+    if hasattr(policy, "reset"):
+        policy.reset()
+    if hasattr(policy, "set_env"):
+        policy.set_env(env)
 
     pm0 = env.state["padding_mask"]
     act_idx = np.where(pm0)[0]
@@ -162,7 +176,8 @@ def rollout(policy, cfg, seed, pos_stride=10, extra_meta=None):
         dd[np.isinf(dd)] = 0.0
         rec["diam"][t] = dd.max()
         rec["radius"][t] = np.linalg.norm(pos - pos.mean(axis=0), axis=1).max()
-        rec["n_comp_r0"][t] = _n_components(d < r0)
+        proximity = d <= r0 if proximity_inclusive else d < r0
+        rec["n_comp_r0"][t] = _n_components(proximity)
         if action is not None:
             a = action[np.ix_(act_idx, act_idx)].astype(bool)
             off = a & ~np.eye(n, dtype=bool)
