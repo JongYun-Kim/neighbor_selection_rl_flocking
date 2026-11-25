@@ -1,0 +1,45 @@
+{
+  "schema_version": "heuristic-comparison-1.0",
+  "manuscript_path": "/home/chohanse/Downloads/Neighbor_Selection_RL___Scientifics_Reports_Nature (1).zip",
+  "environment": {
+    "n_agents": 20,
+    "initial_position_bound": 250.0,
+    "max_steps": 6000
+  },
+  "seeds": "1500-1999",
+  "policy_seed": 42,
+  "policies": {
+    "fc": {},
+    "random": {
+      "selection_probability": 0.5
+    },
+    "distance": {
+      "radius_m": 60.0
+    },
+    "nearest": {
+      "k": 12
+    },
+    "farthest": {
+      "k": 12
+    },
+    "voronoi": {},
+    "mti": {
+      "k": 12,
+      "radius_m": 60.0,
+      "threshold_a": 0.1,
+      "threshold_b": 0.5
+    },
+    "highest_degree": {
+      "beta": 12
+    },
+    "mfnn": {
+      "k": 13
+    },
+    "active_search": {},
+    "gazing_preference": {},
+    "motion_salience": {
+      "motion_salience_threshold": 1.0
+    },
+    "visual_attention": {}
+  }
+}
