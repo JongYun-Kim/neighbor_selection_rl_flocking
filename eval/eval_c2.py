@@ -17,8 +17,8 @@ Outputs: <outdir>/<label>/<label>_s<seed>.npz + <outdir>/<label>_summary.csv
 (default outdir: test_results/eval, gitignored). Per-seed npz are cached: an
 existing file is reused, so a partial re-run only fills the gaps.
 
-Promoted from studies/acs-confirm/src/eval_c2_r3.py, which stays in place as
-the record of that study. The rollout/judge logic is unchanged; the diff is
+Promoted from studies/acs-confirm/src/eval_c2_r3.py (study records removed in
+the 2026-12 cleanup; tag pre-cleanup-20261206). The rollout/judge logic is unchanged; the diff is
 path resolution, imports, and the --outdir flag that replaces the study's
 hardcoded data directory.
 

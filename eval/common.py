@@ -17,8 +17,8 @@ Key repo facts this module relies on (see NOTES_env.md):
   sqrt(sum var(v)) over active agents; exposed per step in info (task_type='acs').
   We recompute both ourselves and cross-check against info when available.
 
-Promoted from studies/acs-conv-knn/src/common.py, which stays in place as the
-record of the ACS k-NN convergence study. The module body is unchanged; only
+Promoted from studies/acs-conv-knn/src/common.py (study records removed in
+the 2026-12 cleanup; tag pre-cleanup-20261206). The module body is unchanged; only
 path resolution and imports differ here (repo root via utils.paths instead of
 a sys.path insert).
 """

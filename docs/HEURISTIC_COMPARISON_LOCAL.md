@@ -7,9 +7,11 @@
 저장소 최상위에서 프로젝트 전용 Python 환경을 사용한다. 현재 컴퓨터의 ROS Python 경로가 섞이지 않도록 `PYTHONPATH`를 제거한다. 휴리스틱 평가에는 GPU가 필요하지 않다.
 
 ```bash
-cd /home/chohanse/Documents/Flocking/neighbor_selection_rl_flocking
+cd <저장소 최상위>
 env -u PYTHONPATH .venv/bin/python -m eval.heuristics --dry-run
 ```
+
+설정의 `manuscript_path`는 원고 zip의 해시를 manifest에 남기는 선택 항목이다. `null`이면 원고 고정 없이 실행되고, 경로를 주면 그 zip의 `main.tex` 해시를 기록한다.
 
 먼저 작은 범위를 실제 실행할 수 있다. 아래 명령은 FC와 최근접 12개 선택만, 초기조건 seed 0과 1에서 각각 전체 6000스텝 실행한다.
 

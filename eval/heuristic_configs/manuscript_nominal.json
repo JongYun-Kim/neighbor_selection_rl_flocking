@@ -1,6 +1,6 @@
 {
   "schema_version": "heuristic-comparison-1.0",
-  "manuscript_path": "/home/chohanse/Downloads/Neighbor_Selection_RL___Scientifics_Reports_Nature (1).zip",
+  "manuscript_path": null,
   "environment": {
     "n_agents": 20,
     "initial_position_bound": 250.0,

@@ -19,8 +19,8 @@ collected, labelled and validated under; post-hoc analyses report C2-for-eval
 convergence time stamped at the start of the qualifying window) by default and
 take ``--criterion main_c2_v1`` to reproduce the recorded outputs.
 
-The copies under studies/*/src are the records of the studies that produced
-them and are kept unmodified; this package is the version to run.
+The studies/*/src copies this package was promoted from were removed in the
+2026-12 cleanup (tag pre-cleanup-20261206); this package is the version to run.
 
 Checkpoint-based commands default to
 ``checkpoints/dynamic_k_nn_best/checkpoint_000592``. An explicit

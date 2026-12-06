@@ -48,12 +48,9 @@ the best fixed-k reference fails 21 and 18 times respectively.
 
 Provenance, exact checkpoint paths and the reproduction commands:
 **`checkpoints/PROVENANCE.md`** (§ *Legacy Dynamic-k NN checkpoints* for ck848).
-Checkpoint binaries are **not in git**. The research record is `studies/`, a
-chronological chain ending at **`studies/acs-confirm/`** (pre-registered
-fresh-seed confirmation, 35/37 PASS) — start from its `REPORT_KO.md` (Korean).
-Per-study `data/` directories are untracked; the summary CSVs behind the table
-above live in `studies/acs-confirm/data/eval/`. Design decisions that reversed an
-earlier plan are logged in `docs/DECISION_LOG.md`.
+The `studies/` research record (chronological chain ending at the pre-registered
+`acs-confirm` round) and `docs/DECISION_LOG.md` were removed from the tip in the
+2026-12 cleanup; recover any of it with `git checkout pre-cleanup-20261206 -- <path>`.
 
 ## Setup
 
@@ -75,9 +72,7 @@ Pinned stack — do not upgrade any of these without a coordinated bump:
 - or Docker: see `docker/` (same pins baked in; mounts the repo at `/workspace`)
 
 Repo-root resolution goes through `utils.paths` (`FLOCK_ROOT` overrides), so the
-trainer, `eval/` and `tools/` run from any clone path. Scripts under `figures/`
-and `legacy/` still hardcode `/workspace/...` — keep the repo at `/workspace`
-(the docker setup does) or edit their `STUDY`/`REPO` constants.
+trainer, `eval/` and `tools/` run from any clone path.
 
 ### What a clone does *not* carry
 
@@ -142,7 +137,7 @@ python tools/check_ck848_parity.py --config /tmp/cfg.json --ref <path>/params.js
 | path | what |
 |---|---|
 | `envs/env.py` | the entire simulator (`NeighborSelectionFlockingEnv`); serves both action encodings via `action_type` |
-| `models/` | the two live policy models — `ppo.py` (ego-centric core, binary edge-selection head) and `ppo_dynamic_k_nn.py` (Dynamic-k cutoff-pointer subclass); dormant variants are under `legacy/` |
+| `models/` | the two live policy models — `ppo.py` (ego-centric core, binary edge-selection head) and `ppo_dynamic_k_nn.py` (Dynamic-k cutoff-pointer subclass) |
 | `dynamic_k_nn.py` | identifiers for the Dynamic-k method (action type/encoding, model id, experiment names) |
 | `train_unified.py` | **the trainer** — all three profiles (see below) |
 | `eval/` | **criterion-of-record and analysis harness** — the unified `python -m eval` CLI covers checkpoint selection, staged C2, population recording, validation, and radius/heatmap/control-effort analysis; the older per-module CLIs remain available for reproduction |
@@ -152,11 +147,9 @@ python tools/check_ck848_parity.py --config /tmp/cfg.json --ref <path>/params.js
 | `test_baselines.py` | heuristic-baseline smoke/regression gate — keep it green |
 | `test_dynamic_k_nn.py` | Dynamic-k test suite (action conversion, padding, cross-size strict-load, short PPO rollout, legacy binary regression) — keep it green |
 | `test_c2_suite.py`, `test_checkpoint_selection.py`, `test_control_effort.py`, `test_eval_*.py` | canonical evaluation workflow regression suites — keep them green |
-| `studies/` | research record; per study: `PROBLEM` / `PLAN` / `RUNLOG` / `REPORT_KO`, plus the `src/` that ran it. `c2-regime-dual-policy/` compared the two methods under one regime and `legacy-ck848/` then corrected its headline — read that pair for why Dynamic-k is the main line |
-| `figures/` | paper-figure pipeline (`figures/README.md`) |
 | `checkpoints/` | canonical policy copies (binaries untracked; `PROVENANCE.md`) |
-| `docs/` | evaluation workflow (`EVALUATION.md`), baseline catalog, heuristic-author guide, `DECISION_LOG.md` |
-| `legacy/` | retired trainers, the retired pre-C2 MC evaluator (`evaluate_checkpoint.py`), dormant model variants (`ppo_centralized.py`, `beta_dist.py`) and dormant experiment scripts + frozen era log (`legacy/HANDOFF.md`). Kept runnable: run from the repo root with `PYTHONPATH=.` |
+| `docs/` | evaluation workflow (`EVALUATION.md`), baseline catalog, heuristic-author guide, heuristic comparison (`HEURISTIC_COMPARISON_LOCAL.md`) |
+| `legacy/baselines_extra.py` | the nine dormant baseline classes re-exported by `baselines.py` (the rest of `legacy/` was retired to git history, tag `pre-cleanup-20261206`) |
 
 ## Training — `train_unified.py`
 
@@ -237,9 +230,9 @@ evaluation commands use
 `checkpoints/dynamic_k_nn_best/checkpoint_000592`; an explicit option always
 overrides the default.
 
-The copies under `studies/*/src/` are the **records** of the studies that
-produced them — kept unmodified, not the version to run. `eval/` reproduces the
-acs-confirm lane exactly (verified seed-by-seed at promotion time).
+`eval/` was promoted from the acs-confirm study and reproduces that lane
+exactly (verified seed-by-seed at promotion time); the study copies were
+removed in the 2026-12 cleanup (tag `pre-cleanup-20261206`).
 
 For the canonical `main_c2_v1` contract, top-5+final checkpoint funnel,
 dev/confirmation lanes, full N=10/20/40 population recording, configurable
@@ -320,10 +313,9 @@ you asked for.
 `WANDB_ENABLED=1` turns it on and then a mode-600 key file at
 `WANDB_API_KEY_FILE_HOST` is required or `start` refuses.
 
-Setting `TRAIN_ENTRY=legacy/train_dynamic_knn.py` runs the retired env-var-driven
-Dynamic-k trainer instead; note its defaults are the *accelerated* variant
-(minibatch 512 / 7 SGD iters / 6M steps), not the ck848 recipe. See
-`docker/train_service.sh`.
+`TRAIN_ENTRY` can point the service at another trainer script; the retired
+env-var-driven `legacy/train_dynamic_knn.py` it used to name was removed in the
+2026-12 cleanup. See `docker/train_service.sh`.
 
 Tests inside the image:
 

@@ -38,6 +38,17 @@ takes an out-of-tree path if you would rather not move the archive.
 | **π_R** | `c2R1_lmix_legacy_260807/GradLoggingPPO_…_cc4e6_…/checkpoint_000110` | Reliability/insurance policy (R1): scratch L-mix training, legacy obs. Failures 1/1000 vs k12 85/1000 (S1); insurance confirmed on every axis in acs-confirm (L 2/1500, N 1/1000). |
 | **A it40** | `c2A_bernoulli_260806/GradLoggingPPO_…_d5510_…/checkpoint_000040` | L=250 specialist (variant A, bernoulli head) at iter 40 — the fine-tune init that produced π_E. Kept for lineage/reproduction. |
 
+## Full-NN selector checkpoint (`full_pointer_nn_best_260830`)
+
+`full_pointer_nn_best_260830/checkpoint_000100` is the binary edge-selection
+("full NN") policy of the round-1 evaluation (`r1-fullnn-*` lanes). Despite the
+historical "pointer" in the directory name, its `params.json` records
+`custom_model: neighbor_selector_rl` with `action_type: binary_vector`, trained
+under the C2 regime (c2_shaping reward, N = 20, L = 250, lr 5e-4, batch 16k).
+No `train_unified.py` profile reproduces this run; its recipe is the package's
+`params.json`. The training run's identity is otherwise undocumented — treat
+the package itself as the source of truth.
+
 ## Legacy Dynamic-k NN checkpoints (pre-rename, added 2026-08-27)
 
 `legacy_distance_pointer_260818/PPO_neighbor_selection_flocking_env_8d07b_00000_0_2026-08-18_06-10-46/`
@@ -61,12 +72,15 @@ entropy penalty**; pointer entropy decays 59.66 -> 15.41 over the run.
 Measured under the acs-confirm criterion of record (seeds 1500-1999, n=500,
 argmax, 6000 steps): ck848 = 100% success, t_conv 532, J 152.6, CVaR10 201.0 —
 the best of every arm measured at L250/N20. Full comparison and the robustness
-matrix: `studies/legacy-ck848/REPORT_KO.md`.
+matrix: `studies/legacy-ck848/REPORT_KO.md` (removed from the tip in the 2026-12
+cleanup; recover with `git checkout pre-cleanup-20261206 -- studies/`).
 
 ## Reproduction (repo root, pinned stack, GPU)
 
-These single-method trainers now live in the study that ran them, unmodified.
-They import repo-root modules, so run them from the repo root with `PYTHONPATH=.`:
+These single-method trainers lived in the study that ran them; `studies/` was
+removed from the tip in the 2026-12 cleanup (tag `pre-cleanup-20261206` — check
+the paths below out from that tag to rerun them). They import repo-root
+modules, so run them from the repo root with `PYTHONPATH=.`:
 
 - A / it40: `PYTHONPATH=. python studies/acs-c2-train/src/train_c2_a.py` — NOTE: its
   `RUN_NAME` constant currently points at the ablation run (`c2A2_…`); set it back to
@@ -99,11 +113,9 @@ python -m eval.pair_judge --arm pol=<name> --arm k12=knnref:12,250,20
 ```
 
 It was promoted from `studies/acs-confirm/src/` and reproduces that study's
-archived numbers exactly. The copies under `studies/*/src/` are the records of
-the studies that produced them, not the version to run; earlier studies'
-`eval_c2.py` copies are additionally outdated (acs-c2-train's lacks the
-`obs_position_scale` handling). Results of the confirmation study:
-`studies/acs-confirm/REPORT_KO.md`.
+archived numbers exactly. The study copies (records, not the version to run)
+were removed from the tip in the 2026-12 cleanup; tag `pre-cleanup-20261206`
+holds them, including the confirmation report `studies/acs-confirm/REPORT_KO.md`.
 
 `legacy/evaluate_checkpoint.py` (retired; it was at the repo root until
 2026-08-29) is the pre-C2 Monte Carlo harness for the centralized-obs model

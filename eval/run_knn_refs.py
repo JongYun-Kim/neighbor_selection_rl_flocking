@@ -15,8 +15,8 @@ Outputs: <outdir>/k{k}_L{L}_N{n}/ (per-seed npz, cached) +
 (default outdir: test_results/knnref, the sibling of the eval outdir that
 eval.pair_judge expects).
 
-Promoted from studies/acs-confirm/src/run_knn_refs3.py, which stays in place
-as the record of that study. The rollout/judge logic is unchanged; the diff is
+Promoted from studies/acs-confirm/src/run_knn_refs3.py (study records removed
+in the 2026-12 cleanup; tag pre-cleanup-20261206). The rollout/judge logic is unchanged; the diff is
 path resolution, imports, and the --outdir flag.
 """
 import argparse

@@ -116,18 +116,23 @@ def _sha(path):
 
 
 def _source_identity(path):
-    manuscript = Path(path).expanduser().resolve()
-    with zipfile.ZipFile(manuscript) as archive:
-        main = archive.read("main.tex")
     files = ["eval/heuristics.py", "eval/heuristic_policies.py", "eval/common.py",
              "eval/protocol.py", "eval/stats.py", "eval/artifacts.py", "baselines.py",
              "legacy/baselines_extra.py", "envs/env.py", "dynamic_k_nn.py",
              "utils/utils.py", "envs/default_env_config.yaml"]
-    return {"manuscript_path": str(manuscript), "manuscript_sha256": _sha(manuscript),
-            "main_tex_sha256": hashlib.sha256(main).hexdigest(),
-            "code_sha256": {name: _sha(ROOT / name) for name in files},
-            "git_commit": subprocess.check_output(
-                ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()}
+    identity = {"manuscript_path": None, "manuscript_sha256": None,
+                "main_tex_sha256": None,
+                "code_sha256": {name: _sha(ROOT / name) for name in files},
+                "git_commit": subprocess.check_output(
+                    ["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip()}
+    if path is not None:  # null: run without pinning a manuscript archive
+        manuscript = Path(path).expanduser().resolve()
+        with zipfile.ZipFile(manuscript) as archive:
+            main = archive.read("main.tex")
+        identity.update(manuscript_path=str(manuscript),
+                        manuscript_sha256=_sha(manuscript),
+                        main_tex_sha256=hashlib.sha256(main).hexdigest())
+    return identity
 
 
 def _plain_json(value):

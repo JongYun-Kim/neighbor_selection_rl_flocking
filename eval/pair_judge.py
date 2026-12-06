@@ -21,8 +21,8 @@ Every arm is summarized on the seed range; every ordered arm pair gets
 McNemar + co-success dJ, so the headline policy-vs-policy pairing and the
 policy-vs-reference insurances read from one table.
 
-Promoted from studies/acs-confirm/src/pair_judge.py, which stays in place as
-the record of that study. The diff is the stats-kit import and the --base
+Promoted from studies/acs-confirm/src/pair_judge.py (study records removed in
+the 2026-12 cleanup; tag pre-cleanup-20261206). The diff is the stats-kit import and the --base
 flag that replaces the study's hardcoded data directory.
 """
 import argparse
