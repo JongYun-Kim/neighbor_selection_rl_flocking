@@ -222,8 +222,8 @@ def main():
             "ck848 reference params.json not found:\n  {}\n"
             "checkpoints/ is gitignored, so a fresh clone does not carry it. "
             "Unpack the handed-over ck848 archive at that path (params.json "
-            "alone is enough for this gate), or pass --ref <path>. See README "
-            "'What a clone does not carry'.".format(args.ref))
+            "alone is enough for this gate), or pass --ref <path>. See "
+            "docs/CHECKPOINT_ARCHIVES.md.".format(args.ref))
     with open(args.ref) as fh:
         ref = json.load(fh)
 

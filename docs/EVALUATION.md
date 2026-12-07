@@ -1,8 +1,9 @@
 # Evaluation workflow
 
 The repository-root `eval` package is the implementation of record. The unified
-entry point is `python -m eval <command> ...`; the older per-module commands in
-the README remain available for reproducibility. New checkpoint selection,
+entry point is `python -m eval <command> ...`; the older per-module commands
+([`EVAL_CLI_LEGACY.md`](EVAL_CLI_LEGACY.md)) remain available for
+reproducibility. New checkpoint selection,
 staged C2 evaluation, population recording, validation, and analysis should use
 the unified entry point.
 
