@@ -142,14 +142,11 @@ python tools/check_ck848_parity.py --config /tmp/cfg.json --ref <path>/params.js
 | `train_unified.py` | **the trainer** — all three profiles (see below) |
 | `eval/` | **criterion-of-record and analysis harness** — the unified `python -m eval` CLI covers checkpoint selection, staged C2, population recording, validation, and radius/heatmap/control-effort analysis; the older per-module CLIs remain available for reproduction |
 | `tools/check_ck848_parity.py` | config-equivalence gate: the `dknn` profile vs the archived ck848 `params.json` |
-| `baselines.py` | heuristic baselines + `create_baseline` factory (nine dormant ones re-exported from `legacy/baselines_extra.py`) |
+| `baselines.py`, `baselines_extra.py` | heuristic baselines + `create_baseline` factory; the nine dormant classes live in `baselines_extra.py` |
 | `callbacks.py`, `grad_logging_ppo.py` | shared RLlib callbacks / PPO subclass — pinned at the repo root: RLlib 2.1 pickles the custom policy class by module path into every checkpoint, so moving them would break existing loads |
-| `test_baselines.py` | heuristic-baseline smoke/regression gate — keep it green |
-| `test_dynamic_k_nn.py` | Dynamic-k test suite (action conversion, padding, cross-size strict-load, short PPO rollout, legacy binary regression) — keep it green |
-| `test_c2_suite.py`, `test_checkpoint_selection.py`, `test_control_effort.py`, `test_eval_*.py` | canonical evaluation workflow regression suites — keep them green |
+| `tests/` | all regression suites (baselines, Dynamic-k, canonical evaluation workflow, heuristic comparison) — keep them green |
 | `checkpoints/` | canonical policy copies (binaries untracked; `PROVENANCE.md`) |
 | `docs/` | evaluation workflow (`EVALUATION.md`), baseline catalog, heuristic-author guide, heuristic comparison (`HEURISTIC_COMPARISON_LOCAL.md`) |
-| `legacy/baselines_extra.py` | the nine dormant baseline classes re-exported by `baselines.py` (the rest of `legacy/` was retired to git history, tag `pre-cleanup-20261206`) |
 
 ## Training — `train_unified.py`
 
@@ -251,10 +248,10 @@ ARTIFACT_ROOT=/absolute/artifact/root \
 Extending:
 
 - Adding a heuristic baseline: `docs/FOR_HEURISTIC_DEVELOPERS.md`, then
-  `python test_baselines.py`.
-- Dynamic-k test suite: `python -m unittest -v test_dynamic_k_nn`.
+  `python -m unittest -v tests.test_baselines`.
+- Dynamic-k test suite: `python -m unittest -v tests.test_dynamic_k_nn`.
 - All maintained regression suites, including the seven evaluation modules:
-  `python -m unittest -v`.
+  `python -m unittest discover -s tests -t . -v`.
 
 ## W&B logging (optional)
 
@@ -324,5 +321,5 @@ docker run --rm --init --shm-size 4g \
   --workdir /workspace/source \
   --mount type=bind,src="$(pwd)",dst=/workspace/source,readonly \
   uom-neighbor-selection \
-  python -m unittest -v
+  python -m unittest discover -s tests -t . -v
 ```

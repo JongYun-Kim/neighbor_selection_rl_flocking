@@ -252,7 +252,7 @@ class PhysicalStudyOracleTest(unittest.TestCase):
                     self.assertEqual((r1, d1), (r2, d2))
 
     def test_nominal_defaults_match_documented_first_two_groups(self):
-        root = Path(__file__).resolve().parent
+        root = Path(__file__).resolve().parents[1]
         config = json.loads((root/"eval/heuristic_configs/manuscript_nominal.json").read_text())
         for name in NAMES:
             merged = dict(DEFAULT_PARAMETERS[name])

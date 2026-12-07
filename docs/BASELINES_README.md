@@ -7,7 +7,7 @@
 >
 > **Where the code lives (2026-08-29):** `baselines.py` (repo root) defines the three
 > heuristics the active code and the studies use — `random`, `distance`, `nearest` —
-> and re-exports the other nine from `legacy/baselines_extra.py`. Nothing about the
+> and re-exports the other nine from `baselines_extra.py`. Nothing about the
 > API changed: every name still imports from `baselines`, and `create_baseline`
 > accepts every type listed here.
 
@@ -409,7 +409,7 @@ For distance-based baselines (distance, nearest, farthest):
 To verify the baselines work correctly, run:
 
 ```bash
-python test_baselines.py
+python -m unittest -v tests.test_baselines
 ```
 
 This will test all four baselines with the flocking environment and verify:

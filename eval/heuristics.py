@@ -118,7 +118,7 @@ def _sha(path):
 def _source_identity(path):
     files = ["eval/heuristics.py", "eval/heuristic_policies.py", "eval/common.py",
              "eval/protocol.py", "eval/stats.py", "eval/artifacts.py", "baselines.py",
-             "legacy/baselines_extra.py", "envs/env.py", "dynamic_k_nn.py",
+             "baselines_extra.py", "envs/env.py", "dynamic_k_nn.py",
              "utils/utils.py", "envs/default_env_config.yaml"]
     identity = {"manuscript_path": None, "manuscript_sha256": None,
                 "main_tex_sha256": None,

@@ -21,7 +21,7 @@ from eval.analysis.core import (
     rank_episode_cutoff_radii,
 )
 
-from test_eval_artifacts import canonical_payload
+from tests.test_eval_artifacts import canonical_payload
 
 
 def mask_payload(horizon=2, n_agents=2):

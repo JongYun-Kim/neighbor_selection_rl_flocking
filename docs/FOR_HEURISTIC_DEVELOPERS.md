@@ -23,7 +23,7 @@ To add a new baseline:
 2. Implement `__init__` and `__call__` methods
 3. Add to the `create_baseline` factory function
 4. Update `BASELINES_README.md` with documentation
-5. Add test case in `test_baselines.py`
+5. Add test case in `tests/test_baselines.py`
 6. Run tests to verify correctness
 
 ## Required Interface
@@ -387,7 +387,7 @@ print("Manual validation passed!")
 
 ### Add to Test Suite
 
-Add your baseline to `test_baselines.py`:
+Add your baseline to `tests/test_baselines.py`:
 
 ```python
 def main():
@@ -401,7 +401,7 @@ def main():
 ### Run Tests
 
 ```bash
-python test_baselines.py
+python -m unittest -v tests.test_baselines
 ```
 
 Expected output:
@@ -573,7 +573,7 @@ If you want to add periodic boundary support:
 - See `envs/env.py` lines 935-1002 for observation construction details
 - See `envs/env.py` lines 394-451 for how actions are processed in `step()`
 - See existing baselines in `baselines.py` for implementation examples
-- See `test_baselines.py` for testing patterns
+- See `tests/test_baselines.py` for testing patterns
 
 ## Questions?
 
